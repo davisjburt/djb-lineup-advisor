@@ -256,6 +256,100 @@ def stash_pool(lg, lk):
         return [], {}
 
 
+GAMELOG_DAYS = 7
+_DAY_STATS = {}  # date -> {pid: stat line}; finished days never change, so they're fetched once
+
+
+def game_logs(lg, ids, today):
+    """Each player's stat lines for the last GAMELOG_DAYS days (games he played only).
+    Read-only, batched 25 players per call. Days before yesterday are cached, so
+    after the first build only yesterday and today are fetched again."""
+    for day in list(_DAY_STATS):
+        if day < today - dt.timedelta(GAMELOG_DAYS):
+            del _DAY_STATS[day]
+    for i in range(GAMELOG_DAYS, -1, -1):
+        day = today - dt.timedelta(i)
+        have = _DAY_STATS.setdefault(day, {})
+        need = ids if i <= 1 else [p for p in ids if p not in have]
+        for k in range(0, len(need), 25):
+            for s in lg.player_stats(need[k:k + 25], "date", date=day):
+                have[int(s["player_id"])] = s
+    logs = {}
+    for day in sorted(_DAY_STATS):
+        for pid, s in _DAY_STATS[day].items():
+            m, a = _ma(s.get("FGM/A"))
+            played = a is not None and (a > 0 or (_num(s.get("PTS")) or 0) > 0 or (_num(s.get("REB")) or 0) > 0)
+            if played:
+                logs.setdefault(pid, []).append((day, s))
+    return logs
+
+
+# ------------------------------------------------------------------ thumbnails
+HERE = os.path.dirname(os.path.abspath(__file__))
+THUMB_DIR = os.path.join(HERE, ".thumbs")
+THUMB_SIZES = {"c": (360, 312), "p": (720, 558)}  # card, panel
+_thumb_lock = threading.Lock()
+_thumb_busy = threading.Event()
+
+
+def thumb_path(pid, size):
+    return os.path.join(THUMB_DIR, f"{int(pid)}-{size}.webp")
+
+
+def make_thumbs(pid, url):
+    """Crop Yahoo's full cutout to head-and-shoulders portraits and save small WebPs.
+
+    The images come from the URLs Yahoo's API supplies; the resized copies stay on
+    this Pi and are shown only on this private page. Skipped when they exist for
+    the same source URL."""
+    from io import BytesIO
+    from PIL import Image
+    full = big_shot(url)
+    src_file = os.path.join(THUMB_DIR, f"{int(pid)}.src")
+    try:
+        if open(src_file).read() == full and all(os.path.exists(thumb_path(pid, s)) for s in THUMB_SIZES):
+            return
+    except OSError:
+        pass
+    r = requests.get(full, timeout=30)
+    r.raise_for_status()
+    im = Image.open(BytesIO(r.content))
+    W, H = im.size
+    bbox = im.getbbox() or (0, 0, W, H)  # palette index 0 is the transparent background
+    cx = (bbox[0] + bbox[2]) / 2
+    for size, (w, h) in THUMB_SIZES.items():
+        cw = min(W, H * w / h)
+        x0 = int(max(0, min(W - cw, cx - cw / 2)))
+        crop = im.crop((x0, 0, x0 + int(cw), H)).convert("RGBA")
+        crop = crop.resize((w, h), Image.BICUBIC, reducing_gap=3.0)
+        tmp = thumb_path(pid, size) + ".tmp"
+        crop.save(tmp, "WEBP", quality=80, method=4)
+        os.replace(tmp, thumb_path(pid, size))
+    with open(src_file, "w") as f:
+        f.write(full)
+
+
+def build_thumbs(shots):
+    """Make thumbnails for everyone on the page, one at a time, in the background."""
+    if _thumb_busy.is_set():
+        return
+
+    def run():
+        _thumb_busy.set()
+        try:
+            os.makedirs(THUMB_DIR, exist_ok=True)
+            for pid, url in list(shots.items()):
+                try:
+                    with _thumb_lock:
+                        make_thumbs(pid, url)
+                except Exception as e:
+                    log.warning("thumbnail failed for %s: %s", pid, e)
+        finally:
+            _thumb_busy.clear()
+
+    threading.Thread(target=run, daemon=True).start()
+
+
 def season_avgs(lg, ids):
     if not ids:
         return {}
@@ -327,6 +421,30 @@ def classify_moves(roster, moves, positions):
     return out, final
 
 
+NORMS = {}  # cat -> (mean, sd, base pct) of the last pool, so single games score on the same scale
+
+
+def game_value(s):
+    """One stat line (a single game) scored on the season pool's per-game scale."""
+    total_v, seen = 0.0, False
+    for cat in CAT_NAMES:
+        if cat not in NORMS:
+            continue
+        mu, sd, base = NORMS[cat]
+        if cat in PCT:
+            m, a = _ma(s.get(PCT[cat][0]))
+            if m is None:
+                continue
+            raw = m - base * a
+        else:
+            raw = _num(s.get(cat))
+            if raw is None:
+                continue
+        total_v += (raw - mu) / sd
+        seen = True
+    return total_v if seen else None
+
+
 def player_values(pool, avgs):
     """Per-game value of each player (sum of z-scores over the 8 categories).
     Percentages are weighted by attempts, so a 90% shooter on 1 attempt barely counts."""
@@ -348,6 +466,7 @@ def player_values(pool, avgs):
             raw = {pid: (_num(s.get(cat)) or 0.0) for pid, s in stats.items()}
         vals = list(raw.values())
         mu, sd = statistics.mean(vals), (statistics.pstdev(vals) or 1)
+        NORMS[cat] = (mu, sd, base if cat in PCT else 0.0)
         per_cat[cat] = {pid: (v - mu) / sd for pid, v in raw.items()}
     value = {pid: sum(per_cat[c][pid] for c in CAT_NAMES) for pid in stats}
     return value, per_cat
@@ -646,6 +765,12 @@ def build():
     value, per_cat = player_values(ids, avgs)
     plans = category_plans(rows, me, roster, avgs, per_cat, wk_this)
     try:
+        logs = game_logs(lg, ids, today)
+    except Exception:  # the form chart is a nicety; never fail the page over it
+        log.warning("couldn't load game logs", exc_info=True)
+        logs = {}
+    build_thumbs(shots)
+    try:
         activity = recent_transactions(lg)
     except Exception:
         log.warning("couldn't load transactions", exc_info=True)
@@ -661,7 +786,7 @@ def build():
         "avgs": avgs, "value": value, "per_cat": per_cat, "plans": plans,
         "ideas": waiver_ideas(roster, fa, avgs, value, rows, me, wk_this, wk_next, per_day, today, next_mon, inj),
         "open_il": open_il, "stash": il_stash(stash + fa, avgs, value, inj, open_il),
-        "drops": recent_drops(activity, built), "activity": activity,
+        "drops": recent_drops(activity, built), "activity": activity, "logs": logs,
     }
 
 
@@ -767,6 +892,9 @@ ICONS = {  # 24px line icons, one stroke weight
     "categories": '<path d="M5 20V11M10 20V5M15 20v-7M20 20V8"/>',
     "league": '<path d="M8 4h8v5a4 4 0 0 1-8 0V4zM8 6H5a3 3 0 0 0 3 4M16 6h3a3 3 0 0 1-3 4M12 13v4M8.5 20h7M10 17h4"/>',
     "close": '<path d="M6 6l12 12M18 6L6 18"/>',
+    "search": '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4 4"/>',
+    "refresh": '<path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3M19.5 4.5v4h-4"/>',
+    "help": '<circle cx="12" cy="12" r="8.5"/><path d="M9.8 9.6a2.3 2.3 0 0 1 4.4.9c0 1.5-2.2 2-2.2 3.3M12 16.6v.1"/>',
 }
 OLD_PATHS = {"/categories": "categories", "/lineup": "team", "/players": "players",
              "/standings": "league", "/activity": "league"}
@@ -791,12 +919,19 @@ def big_shot(url):
     return url[i:] if i > 0 else url
 
 
-def img(d, p, cls):
-    small = d["shots"].get(int(p["player_id"]))
-    if not small:
+def img(d, p, cls, size="c"):
+    """A player's portrait: the Pi's own small thumbnail when it's ready, otherwise
+    Yahoo's tiny headshot (the thumbnail appears on the next page load)."""
+    pid = int(p["player_id"])
+    small = d["shots"].get(pid)
+    if os.path.exists(thumb_path(pid, size)):
+        src = f"/thumb/{pid}-{size}.webp"
+    elif small:
+        src = small
+    else:
         return f'<span class="{cls} noimg" aria-hidden="true"></span>'
-    return (f'<img class="{cls}" src="{esc(big_shot(small))}" alt="" loading="lazy" referrerpolicy="no-referrer" '
-            f'onerror="this.onerror=null;this.src=\'{esc(small)}\'">')
+    fallback = f' onerror="this.onerror=null;this.src=\'{esc(small)}\'"' if small and src != small else ""
+    return f'<img class="{cls}" src="{esc(src)}" alt="" loading="lazy" referrerpolicy="no-referrer"{fallback}>'
 
 
 def standing(d):
@@ -853,10 +988,9 @@ def card(d, p, view, extra=""):
     pid = p["player_id"]
     return (f'<button type="button" class="card" data-pid="{pid}" data-pos="{group_of(p)}" '
             f'data-il="{1 if il else 0}" data-inj="{1 if st else 0}" aria-controls="panel-{view}">'
-            f'<span class="cimg">{img(d, p, "cphoto")}{badge(st)}</span>'
+            f'<span class="cimg">{img(d, p, "cphoto")}{badge(st)}{"<span class=il>IL</span>" if il else ""}</span>'
             f'<span class="cname">{esc(p["name"])}</span>'
-            f'<span class="csub">{esc(positions_of(p))} · {esc(p.get("editorial_team_abbr", ""))}</span>'
-            f'<span class="cgame">{esc(game_txt(d, p)) if not il else "On IL"}</span>{extra}</button>')
+            f'<span class="csub">{esc(positions_of(p))} · {esc(p.get("editorial_team_abbr", ""))}</span>{extra}</button>')
 
 
 def fit_bars(d, pid):
@@ -872,11 +1006,74 @@ def fit_bars(d, pid):
                     f'style="left:{left:.1f}%;width:{w:.1f}%"></i></span><span class="fz">{z:+.1f}</span></div>')
     if not rows:
         return ""
-    v = d["value"].get(pid)
-    return (f'<div class="pblock"><div class="pbh"><span>Fit for your team</span>'
-            + (f'<b>{v:+.1f}</b>' if v is not None else "") + f'</div>{"".join(rows)}'
-            '<p class="foot">How far above (green) or below (red) an average player in this pool he is per game, '
-            'by category. Percentages are weighted by attempts.</p></div>')
+    return ('<details class="full"><summary class="pillbtn">Full statistics<span class="chev-r" aria-hidden="true">›</span></summary>'
+            f'<div class="fits">{"".join(rows)}</div>'
+            '<p class="foot">How far above or below an average player in this pool he is per game, by category. '
+            'Percentages are weighted by attempts.</p></details>')
+
+
+def recent_avg(logs, cat):
+    """Per-game average over the logged games (percentages from total makes and attempts)."""
+    if not logs:
+        return None
+    if cat in PCT:
+        m = sum((_ma(s.get(PCT[cat][0]))[0] or 0) for _, s in logs)
+        a = sum((_ma(s.get(PCT[cat][0]))[1] or 0) for _, s in logs)
+        return m / a if a else None
+    vals = [_num(s.get(cat)) for _, s in logs]
+    vals = [v for v in vals if v is not None]
+    return sum(vals) / len(vals) if vals else None
+
+
+def form_chart(d, pid):
+    """Fantasy value of each game in the last week, against his season average."""
+    logs = d["logs"].get(pid, [])
+    pts = [(day, game_value(s)) for day, s in logs]
+    pts = [(day, v) for day, v in pts if v is not None]
+    season = d["value"].get(pid)
+    head = ('<div class="pch"><span>Form</span>'
+            + (f'<span class="muted">season <b>{season:+.1f}</b></span>' if season is not None else "") + '</div>')
+    if len(pts) < 2:
+        return (f'<div class="pcard">{head}<p class="foot">Fewer than 2 games in the last {GAMELOG_DAYS} days, '
+                'so there is no trend to show yet.</p></div>')
+    W, H, L, R, T, B = 300, 150, 26, 10, 26, 22
+    vals = [v for _, v in pts] + ([season] if season is not None else [])
+    lo, hi = min(vals), max(vals)
+    pad = max(0.6, (hi - lo) * 0.15)
+    lo, hi = lo - pad, hi + pad
+
+    def x(i):
+        return L + (W - L - R) * i / (len(pts) - 1)
+
+    def y(v):
+        return T + (H - T - B) * (hi - v) / (hi - lo)
+
+    line = " ".join(f"{x(i):.1f},{y(v):.1f}" for i, (_, v) in enumerate(pts))
+    area = f"{x(0):.1f},{H - B} " + line + f" {x(len(pts) - 1):.1f},{H - B}"
+    step = next(s for s in (0.5, 1, 2, 5, 10, 20) if (hi - lo) / s <= 4)
+    ticks = [k * step for k in range(math.ceil(lo / step), math.floor(hi / step) + 1)]
+    grid = "".join(f'<line x1="{L}" x2="{W - R}" y1="{y(t):.1f}" y2="{y(t):.1f}" class="g"/>'
+                   f'<text x="{L - 6}" y="{y(t) + 3:.1f}" class="yl">{t:g}</text>' for t in ticks)
+    base = (f'<line x1="{L}" x2="{W - R}" y1="{y(season):.1f}" y2="{y(season):.1f}" class="base"/>'
+            if season is not None else "")
+    labels = "".join(f'<text x="{x(i):.1f}" y="{H - 6}" class="xl">{day.strftime("%a")}</text>'
+                     for i, (day, _) in enumerate(pts))
+    lx, ly, lv = x(len(pts) - 1), y(pts[-1][1]), pts[-1][1]
+    tip_x = min(max(lx - 22, L), W - R - 44)
+    tip_y = max(ly - 26, 2)
+    season_txt = f" Season average {season:+.1f}." if season is not None else ""
+    svg = (f'<svg class="chart" viewBox="0 0 {W} {H}" role="img" aria-label="Fantasy value in each of his last '
+           f'{len(pts)} games: {", ".join(f"{v:+.1f}" for _, v in pts)}.{season_txt}">'
+           f'<defs><linearGradient id="fg{pid}" x1="0" y1="0" x2="0" y2="1">'
+           f'<stop offset="0" stop-color="#3b6ff5" stop-opacity=".45"/>'
+           f'<stop offset="1" stop-color="#3b6ff5" stop-opacity="0"/></linearGradient></defs>{grid}{base}'
+           f'<polygon points="{area}" fill="url(#fg{pid})"/><polyline points="{line}" class="ln"/>'
+           + "".join(f'<circle cx="{x(i):.1f}" cy="{y(v):.1f}" r="2.5" class="pt"/>' for i, (_, v) in enumerate(pts))
+           + f'<circle cx="{lx:.1f}" cy="{ly:.1f}" r="4" class="last"/>'
+           f'<rect x="{tip_x:.1f}" y="{tip_y:.1f}" width="44" height="17" rx="5" class="tip"/>'
+           f'<text x="{tip_x + 22:.1f}" y="{tip_y + 12:.1f}" class="tipt">{lv:+.1f}</text>{labels}</svg>')
+    return (f'<div class="pcard">{head}{svg}<p class="foot">Each point is one game&#8217;s fantasy value on the same '
+            'scale as his season average (dashed line).</p></div>')
 
 
 def panel(d, p, view):
@@ -885,6 +1082,7 @@ def panel(d, p, view):
     e = d["inj"].get(norm_name(p["name"])) or {}
     code = team_code(p.get("editorial_team_abbr"))
     a = d["avgs"].get(pid, {})
+    logs = d["logs"].get(pid, [])
     notes = []
     if st:
         ret = f' ESPN expects him back around {e["ret"].strftime("%b %-d")}.' if e.get("ret") else ""
@@ -895,31 +1093,41 @@ def panel(d, p, view):
     if view == "team":
         cur = p.get("selected_position", BENCH)
         new = d["plan_pos"].get(p["player_id"], cur)
-        slot = f'{esc(cur)} → <b>{esc(new)}</b> (suggested)' if new != cur else esc(cur)
-        notes.append(f'<p class="pnote">Slot today: {slot}</p>')
+        if new != cur:
+            notes.append(f'<p class="pnote act">Move him {esc(cur)} → <b>{esc(new)}</b> today</p>')
     else:
         for i in d["ideas"]:
             if i["add"]["player_id"] == p["player_id"]:
                 notes.append(f'<p class="pnote act">Best swap: drop <b>{esc(i["drop"]["name"])}</b>, '
-                             f'{pts_txt(i["net"])} roto by the end of next week ({esc(delta_txt(i))}).</p>')
+                             f'{pts_txt(i["net"])} roto by the end of next week ({esc(delta_txt(i))})</p>')
         for s in d["stash"]:
             if s["p"]["player_id"] == p["player_id"]:
-                notes.append(f'<p class="pnote act">Can go straight into your open IL slot, no drop needed.</p>')
+                notes.append('<p class="pnote act">Can go straight into your open IL slot, no drop needed</p>')
         w = waiver_txt(d, p)
         if w:
-            notes.append(f'<p class="pnote warn">{esc(w)}.</p>')
-        notes.append(f'<p class="pnote">{p.get("percent_owned", 0)}% owned in Yahoo leagues</p>')
-    kv = "".join(f'<div><span>{c}</span><b>{stat(a.get(c), c)}</b></div>' for c in CAT_NAMES)
+            notes.append(f'<p class="pnote warn">{esc(w)}</p>')
+    meta = esc(positions_of(p))
+    n = len(logs)
+    rows = "".join(
+        f'<div class="srow"><span class="sl">{c}</span><b>{stat(a.get(c), c)}</b>'
+        f'<span class="st">{stat(recent_avg(logs, c), c) if logs else "–"}</span></div>'
+        for c in CAT_NAMES)
+    owned = f' · {p.get("percent_owned", 0)}% owned' if view != "team" else ""
+    back = "Back to team" if view == "team" else "Back to free agents"
+    recent_h = f"Last {n} game{'' if n == 1 else 's'}" if n else "Recent"
     return (f'<div class="panel-body" data-pid="{p["player_id"]}" hidden>'
-            f'<div class="pphoto">{img(d, p, "pimg")}</div>'
-            f'<h2 class="pname">{esc(p["name"])}{badge(st)}</h2>'
-            f'<div class="ppos">{esc(positions_of(p))} · {esc(p.get("editorial_team_abbr", ""))}</div>'
-            f'<div class="chips"><span class="chip">{esc(game_txt(d, p))}</span>'
-            f'<span class="chip">{d["wk_this"].get(code, 0)} games left this week</span>'
-            f'<span class="chip">{d["wk_next"].get(code, 0)} next week</span></div>'
-            + "".join(notes)
-            + f'<div class="pblock"><div class="pbh"><span>Season averages</span></div><div class="kv">{kv}</div></div>'
-            + fit_bars(d, pid) + '</div>')
+            f'<button type="button" class="back">‹ <span>{back}</span></button>'
+            f'<div class="pcard idc"><div class="pphoto">{img(d, p, "pimg", "p")}</div>'
+            f'<div class="pidrow"><div><h2 class="pname">{esc(p["name"])}{badge(st)}</h2>'
+            f'<div class="ppos">{meta}</div></div>'
+            f'<div class="pkey"><b>{d["wk_this"].get(code, 0)}/{d["wk_next"].get(code, 0)}</b>'
+            f'<span>games this wk/next</span></div></div>'
+            f'<div class="chips"><span class="chip"><span class="tm">{esc((code or "?")[:3])}</span>'
+            f'<span>{esc(p.get("editorial_team_abbr", ""))}{owned}</span></span>'
+            f'<span class="chip"><span>{esc(game_txt(d, p))}</span></span></div></div>'
+            f'<div class="pcard">{"".join(notes)}<div class="srows"><div class="srow sh"><span>Per game</span>'
+            f'<span>Season</span><span>{recent_h}</span></div>{rows}</div>{fit_bars(d, pid)}</div>'
+            f'{form_chart(d, pid)}</div>')
 
 
 def grid_view(d, view, players, pills, tiles_html, after=""):
@@ -929,7 +1137,7 @@ def grid_view(d, view, players, pills, tiles_html, after=""):
                          for i, (f, lbl) in enumerate(pills))
     return (f'<div class="tiles">{tiles_html}</div>'
             f'<div class="split"><div class="gridcol"><div class="pills" role="group" aria-label="Filter">{pills_html}</div>'
-            f'<div class="grid">{cards}</div><p class="empty" hidden>No players match this filter.</p>{after}</div>'
+            f'<div class="grid">{cards}</div><p class="empty" hidden>No players match.</p>{after}</div>'
             f'<aside class="panel" id="panel-{view}" aria-label="Player details">'
             f'<button type="button" class="pclose" aria-label="Close details">{icon("close")}</button>'
             f'{panels}</aside></div>')
@@ -1101,7 +1309,8 @@ def view_team(d):
     il = len(roster) - len(non_il)
     il_cap = sum(int(i.get("count", 0)) for k, i in d["positions"].items() if k in IL_SLOTS)
     playing = playing_today(d)
-    tiles = (tile("Roster", f'{len(non_il)}', f'plus {il} of {il_cap} IL')
+    cap = sum(int(i.get("count", 0)) for k, i in d["positions"].items() if k not in IL_SLOTS)
+    tiles = (tile("Players", f'{len(non_il)}<small>/{cap}</small>', f'plus {il} of {il_cap} on IL')
              + tile("Playing today", str(len(playing)), "players with games")
              + tile("Open IL slots", str(d["open_il"]), "" if d["open_il"] else "IL is full"))
     if d["stash"]:
@@ -1188,7 +1397,9 @@ def render(d, path="/"):
                   f'{icon(k)}<span>{esc(t)}</span></a>' for k, t in VIEWS)
     subs = {"%%TEAM%%": esc(d["me"]["name"]), "%%DATE%%": esc(d["today"].strftime("%a, %b %-d")),
             "%%STAND%%": esc(head), "%%SHORT%%": esc(short), "%%PTS%%": f'{d["me"]["total"]:g}', "%%TOP%%": esc(top),
-            "%%NOW%%": esc(d["built"].strftime("%-I:%M %p")), "%%CACHE%%": str(CACHE_MIN), "%%NAV%%": nav, "%%BODY%%": body}
+            "%%NOW%%": esc(d["built"].strftime("%-I:%M %p")), "%%CACHE%%": str(CACHE_MIN), "%%NAV%%": nav,
+            "%%ISEARCH%%": icon("search"), "%%IREFRESH%%": icon("refresh"), "%%IHELP%%": icon("help"),
+            "%%MONO%%": esc(d["me"]["name"][:3].upper()), "%%BODY%%": body}
     out = PAGE
     for k, v in subs.items():
         out = out.replace(k, v)
@@ -1197,193 +1408,241 @@ def render(d, path="/"):
 
 PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="dark"><meta name="theme-color" content="#0e1729">
+<meta name="color-scheme" content="dark"><meta name="theme-color" content="#0a0a0b">
 <title>%%TEAM%% · %%STAND%%</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
-:root{--bg:#0b1220;--rail:#0e1729;--card:#141f33;--raised:#1c2a43;--photo:#1d3156;--line:rgba(232,236,243,.08);
---line2:rgba(232,236,243,.17);--ink:#e8ecf3;--sec:#b0b9cb;--mut:#8f99ad;--act:#40c9a8;--actink:#04241d;
---actsoft:rgba(64,201,168,.13);--close:#8aabff;--closesoft:rgba(138,171,255,.13);--protect:#f2ab55;
---protectsoft:rgba(242,171,85,.13);--safe:#72d293;--safesoft:rgba(114,210,147,.12);--neg:#f4776f;
---negsoft:rgba(244,119,111,.15);--dot:rgba(232,236,243,.30);color-scheme:dark}
+:root{--bg:#0a0a0b;--rail:#0d0d0f;--card:#16171a;--raised:#1d1f23;--photo:#26282d;--line:rgba(255,255,255,.07);
+--line2:rgba(255,255,255,.12);--ink:#f2f3f5;--sec:#a3a7b0;--mut:#6f7480;--blue:#3b6ff5;--bluehi:#5b87ff;
+--bluesoft:rgba(59,111,245,.14);--neg:#ef5350;--negsoft:rgba(239,83,80,.15);--dot:rgba(255,255,255,.28);
+--ease:cubic-bezier(.22,1,.36,1);color-scheme:dark}
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%;background:var(--bg)}
-body{margin:0;background:var(--bg);color:var(--ink);font:15px/22px Geist,system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
-::selection{background:var(--actsoft);color:var(--ink)}
-a{color:var(--act);text-underline-offset:3px}
-b,.strong{font-weight:600}.muted{color:var(--mut)}
-.num,td.num,.pts,.when,.kv b,.fz,.mv,.day b,.track-wrap .end,.tv{font-family:"Geist Mono",ui-monospace,monospace;font-variant-numeric:tabular-nums}
-:focus-visible{outline:2px solid var(--act);outline-offset:2px;border-radius:8px}
+body{margin:0;background:var(--bg);color:var(--ink);font:500 14px/20px Manrope,system-ui,-apple-system,"Segoe UI",sans-serif;
+font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
+::selection{background:var(--bluesoft)}
+a{color:var(--bluehi);text-decoration:none}
+b,.strong{font-weight:700}.muted{color:var(--mut)}.dim{color:var(--sec)}
+:focus-visible{outline:2px solid var(--blue);outline-offset:2px;border-radius:10px}
 [hidden]{display:none!important}
 *{scrollbar-color:var(--raised) transparent}
+button{font:inherit;color:inherit}
 
-.app{display:grid;grid-template-columns:232px minmax(0,1fr);min-height:100vh}
-.rail{position:sticky;top:0;height:100vh;background:var(--rail);border-right:1px solid var(--line);padding:24px 12px 20px;display:flex;flex-direction:column}
-.brand{font-size:19px;font-weight:600;letter-spacing:.01em;padding:0 12px 28px}
+/* shell */
+.app{display:grid;grid-template-columns:220px minmax(0,1fr);min-height:100vh}
+.rail{position:sticky;top:0;height:100vh;background:var(--rail);padding:28px 0 20px;display:flex;flex-direction:column}
+.brand{font-size:18px;font-weight:700;padding:0 24px 48px;letter-spacing:.01em}
 .rail nav{display:grid;gap:4px}
-.rail nav a,.tabbar a{color:var(--sec);text-decoration:none}
-.rail nav a{display:flex;align-items:center;gap:12px;padding:12px;border-radius:10px;transition:background-color 150ms,color 150ms}
-.rail nav a:hover{background:var(--card);color:var(--ink)}
-.rail nav a[aria-current]{background:var(--raised);color:var(--ink);font-weight:500}
-[aria-current] .ic{color:var(--act)}
+.rail nav a,.tabbar a{color:var(--ink);text-decoration:none}
+.rail nav a{position:relative;display:flex;align-items:center;gap:12px;height:52px;padding:0 24px;font-weight:500;transition:background-color 150ms var(--ease)}
+.rail nav a .ic{color:var(--sec)}
+.rail nav a:hover{background:var(--card)}
+.rail nav a[aria-current]{background:var(--card);font-weight:700}
+.rail nav a[aria-current]::after{content:"";position:absolute;right:0;top:0;bottom:0;width:3px;background:var(--blue)}
+.rail nav a[aria-current] .ic{color:var(--blue)}
 .ic{width:20px;height:20px;flex:none}
-.railfoot{margin-top:auto;padding:0 12px;font-size:12px;line-height:18px;color:var(--mut)}
+.railfoot{margin-top:auto;padding:0 24px;font-size:12px;line-height:18px;color:var(--mut)}
 
-.main{padding:24px 28px 48px;min-width:0;max-width:1360px}
-.top{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin-bottom:20px}
-.top h1{margin:0;font-size:26px;line-height:32px;font-weight:600;letter-spacing:-.01em}
-.top .meta{font-size:13px;color:var(--mut);margin-top:2px}
-.stand{text-align:right}
-.stand .big{white-space:nowrap;display:inline-flex;align-items:baseline;gap:8px;padding:6px 14px;border-radius:999px;background:var(--raised);font-size:15px}
-.stand .big b{color:var(--act)}
-.stand .stand-sub{display:block;font-size:12px;color:var(--mut);margin-top:6px}
+.main{padding:20px 32px 48px;min-width:0;max-width:1440px}
+.topbar{display:flex;align-items:center;gap:24px;height:64px;margin-bottom:24px}
+.search{display:flex;align-items:center;width:300px;height:56px;padding:0 6px 0 20px;border:1px solid var(--line2);border-radius:28px;background:transparent}
+.search input{flex:1;min-width:0;background:none;border:0;outline:0;color:var(--ink);font:500 14px Manrope,system-ui,sans-serif}
+.search input::placeholder{color:var(--mut)}
+.search .sbtn{display:grid;place-items:center;width:44px;height:44px;border-radius:22px;background:var(--raised);color:var(--bluehi)}
+.vt{font-size:15px;font-weight:600;color:var(--sec)}
+.vt b{color:var(--ink);font-weight:700}
+.toolbar{margin-left:auto;display:flex;align-items:center;gap:8px}
+.iconbtn{display:grid;place-items:center;width:40px;height:40px;border-radius:20px;color:var(--sec);transition:color 150ms var(--ease),background-color 150ms var(--ease)}
+.iconbtn:hover{color:var(--ink);background:var(--card)}
+.teamchip{display:flex;align-items:center;gap:12px;margin-left:16px}
+.mono{display:grid;place-items:center;width:48px;height:48px;border-radius:24px;background:var(--blue);font-weight:700;font-size:14px;letter-spacing:.02em}
+.teamchip .tc b{display:block;font-size:18px;line-height:22px}
+.teamchip .tc b small{font-size:12px;font-weight:600;color:var(--sec);margin-left:4px}
+.teamchip .tc span{display:block;font-size:12px;line-height:16px;color:var(--mut)}
 
-.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}
-.tile{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px 18px;min-width:0}
-.tl{font-size:13px;color:var(--mut)}
-.tv{font-size:34px;line-height:42px;font-weight:500;margin-top:4px;letter-spacing:-.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.tv small{font-size:20px;color:var(--mut);font-weight:400}
-.tile.name .tv{font-family:Geist,system-ui,sans-serif;font-weight:600;font-size:26px}
-.ts{font-size:13px;line-height:18px;color:var(--sec);margin-top:2px}
-.tile.accent{display:flex;align-items:center;gap:14px;color:var(--ink);text-decoration:none;transition:border-color 150ms}
-.tile.accent:hover{border-color:var(--act)}
-.tico{flex:none;display:grid;place-items:center;width:52px;height:52px;border-radius:14px;background:var(--act);color:var(--actink)}
-.tico .ic{width:26px;height:26px}
-.tv.sm{display:block;font:600 18px/24px Geist,system-ui,sans-serif;margin:0;letter-spacing:0}
+/* tiles */
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+.tile{background:var(--card);border-radius:14px;padding:20px 24px;min-width:0;min-height:112px}
+.tl{font-size:13px;color:var(--sec)}
+.tv{font-size:40px;line-height:48px;font-weight:700;margin-top:8px;letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tv small{font-size:18px;color:var(--sec);font-weight:600;margin-left:2px}
+.tile.name .tv{font-size:28px}
+.ts{font-size:13px;line-height:18px;color:var(--mut);margin-top:2px}
+.tile.accent{display:flex;align-items:center;gap:16px;color:var(--ink);text-decoration:none;transition:background-color 150ms var(--ease)}
+.tile.accent:hover{background:var(--raised)}
+.tico{flex:none;display:grid;place-items:center;width:64px;height:64px;border-radius:12px;background:var(--blue);color:#fff;box-shadow:inset 0 1px 0 rgba(255,255,255,.18)}
+.tico .ic{width:28px;height:28px}
+.tv.sm{display:block;font-size:18px;line-height:24px;margin:0;letter-spacing:0}
 .tile.accent .ts{display:block}
 
-.split{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:16px;margin-top:20px;align-items:start}
-.pills{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
-.pill{appearance:none;font:500 12px/16px Geist,system-ui,sans-serif;letter-spacing:.06em;text-transform:uppercase;color:var(--sec);background:transparent;border:1px solid var(--line2);border-radius:999px;padding:10px 18px;cursor:pointer;transition:background-color 150ms,color 150ms,border-color 150ms}
-.pill:hover{color:var(--ink);border-color:var(--sec)}
-.pill.on{background:var(--raised);color:var(--ink);border-color:var(--act)}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(156px,1fr));gap:10px}
-.card{appearance:none;font:inherit;color:inherit;text-align:center;display:flex;flex-direction:column;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:0 0 14px;cursor:pointer;overflow:hidden;transition:border-color 150ms,transform 150ms}
+/* grid + cards */
+.split{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:16px;margin-top:40px;align-items:start}
+.pills{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:20px}
+.pill{appearance:none;font:500 13px/16px Manrope,system-ui,sans-serif;letter-spacing:.06em;text-transform:uppercase;color:var(--ink);
+background:transparent;border:1px solid var(--line2);border-radius:26px;height:52px;padding:0 28px;cursor:pointer;
+transition:background-color 150ms var(--ease),border-color 150ms var(--ease)}
+.pill:hover{background:var(--card)}
+.pill.on{border-color:var(--blue);background:var(--bluesoft)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:8px}
+.card{appearance:none;text-align:center;display:flex;flex-direction:column;align-items:center;background:var(--card);
+border:1.5px solid transparent;border-radius:14px;padding:0 0 16px;cursor:pointer;overflow:hidden;transition:border-color 150ms var(--ease)}
 .card:hover{border-color:var(--line2)}
-.card.sel{border-color:var(--act);box-shadow:0 0 0 1px var(--act)}
-.cimg{position:relative;display:block;width:100%;height:136px;background:radial-gradient(110% 85% at 50% 100%,var(--photo) 0%,var(--card) 72%)}
-.cphoto{display:block;width:100%;height:100%;object-fit:contain;object-position:50% 100%}
+.card.sel{border-color:var(--blue)}
+.cimg{position:relative;display:block;width:100%;aspect-ratio:360/312;background:radial-gradient(120% 90% at 50% 30%,var(--photo) 0%,#1b1c20 55%,#121316 100%)}
+.cphoto{display:block;width:100%;height:100%;object-fit:cover;object-position:50% 0}
 .noimg{display:block;width:100%;height:100%}
 .cimg .badge{position:absolute;top:8px;right:8px;margin:0}
-.cname{font-weight:600;font-size:14px;line-height:20px;margin-top:10px;padding:0 8px}
-.csub{font-size:12px;line-height:16px;color:var(--mut);padding:0 8px}
-.cgame{font-size:12px;line-height:16px;color:var(--sec);margin-top:6px;padding:0 8px}
+.cimg .il{position:absolute;top:8px;left:8px;font-size:11px;font-weight:700;line-height:16px;padding:0 6px;border-radius:4px;background:rgba(0,0,0,.55);color:var(--sec)}
+.cname{font-weight:700;font-size:15px;line-height:20px;margin-top:12px;padding:0 8px}
+.csub{font-size:13px;line-height:18px;color:var(--mut);margin-top:2px;padding:0 8px}
 .empty{color:var(--mut);padding:24px 0}
 
-.panel{position:sticky;top:24px;background:var(--card);border:1px solid var(--line);border-radius:16px;max-height:calc(100vh - 48px);overflow-y:auto;overscroll-behavior:contain}
+/* detail panel: stacked cards */
+.panel{position:sticky;top:20px;max-height:calc(100vh - 40px);overflow-y:auto;overscroll-behavior:contain;
+background:var(--card);border-radius:18px;padding:12px}
 .pclose{display:none}
-.pphoto{height:230px;background:radial-gradient(100% 90% at 50% 100%,var(--photo) 0%,var(--card) 75%);border-bottom:1px solid var(--line)}
-.pimg{display:block;width:100%;height:100%;object-fit:contain;object-position:50% 100%}
-.panel-body{padding-bottom:18px}
-.panel-body>*:not(.pphoto){margin-left:18px;margin-right:18px}
-.pname{font-size:22px;line-height:28px;font-weight:600;margin-top:16px;margin-bottom:0}
-.ppos{color:var(--act);font-size:14px;margin-top:2px}
-.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
-.chip{font-size:12px;line-height:16px;color:var(--sec);background:var(--raised);border-radius:999px;padding:5px 10px}
-.pnote{font-size:13px;line-height:19px;color:var(--sec);margin:10px 0 0}
-.pnote.warn{color:var(--protect)}.pnote.act{color:var(--act)}
-.pblock{border-top:1px solid var(--line);margin-top:16px;padding-top:14px}
-.pbh{display:flex;justify-content:space-between;font-size:13px;color:var(--mut);margin-bottom:10px}
-.pbh b{font-family:"Geist Mono",monospace;color:var(--ink)}
-.kv{display:grid;grid-template-columns:repeat(4,1fr);gap:10px 8px}
-.kv div{display:flex;flex-direction:column}.kv span{font-size:11px;color:var(--mut);letter-spacing:.04em}
-.kv b{font-size:15px;font-weight:500}
+.back{appearance:none;display:flex;align-items:center;gap:8px;background:none;border:0;padding:6px 6px 14px;color:var(--sec);font-size:15px;cursor:pointer}
+.back::first-letter{color:var(--mut)}
+.back:hover{color:var(--ink)}
+.pcard{background:var(--bg);border-radius:14px;padding:16px;margin-bottom:12px}
+.pcard:last-child{margin-bottom:0}
+.pcard.idc{padding:0 0 16px;overflow:hidden;background:#111215}
+.pphoto{aspect-ratio:720/558;background:radial-gradient(110% 90% at 50% 30%,var(--photo) 0%,#1b1c20 55%,#121316 100%)}
+.pimg{display:block;width:100%;height:100%;object-fit:cover;object-position:50% 0}
+.pidrow{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;padding:16px 16px 0}
+.pname{font-size:22px;line-height:28px;font-weight:700;margin:0}
+.ppos{color:var(--bluehi);font-size:14px;margin-top:4px}
+.pkey{text-align:right;white-space:nowrap}
+.pkey b{display:block;font-size:15px}.pkey span{font-size:11px;color:var(--mut)}
+.chips{display:flex;flex-wrap:wrap;gap:8px;padding:16px 16px 0}
+.chip{display:flex;align-items:center;gap:8px;min-height:44px;padding:6px 14px 6px 6px;border-radius:12px;background:var(--card);font-size:13px;line-height:16px;color:var(--ink)}
+.chip>span:only-child{padding-left:8px}
+.tm{display:grid;place-items:center;width:32px;height:32px;border-radius:16px;background:var(--raised);font-size:10px;font-weight:700;color:var(--sec)}
+.pnote{font-size:13px;line-height:19px;color:var(--sec);margin:0 0 12px}
+.pnote.warn{color:#ff8a80}.pnote.act{color:var(--bluehi)}
+.srows{display:grid}
+.srow{display:grid;grid-template-columns:1fr 64px 72px;align-items:center;height:26px;font-size:13px}
+.srow .sl{font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--sec)}
+.srow b{color:var(--bluehi);font-weight:600;text-align:right;font-size:14px}
+.srow .st{text-align:right;color:var(--mut)}
+.srow.sh{height:22px;font-size:11px;color:var(--mut)}.srow.sh span:not(:first-child){text-align:right}
+.full{margin-top:14px}
+.pillbtn{display:inline-flex;align-items:center;gap:8px;height:30px;padding:0 14px;border-radius:15px;background:var(--card);
+font-size:12px;color:var(--sec);cursor:pointer;list-style:none}
+.pillbtn::-webkit-details-marker{display:none}
+.pillbtn:hover{color:var(--ink)}
+.chev-r{transition:transform 180ms var(--ease)}
+.full[open] .chev-r{transform:rotate(90deg)}
+.fits{margin-top:12px}
 .fit{display:grid;grid-template-columns:44px 1fr 40px;gap:10px;align-items:center;height:24px}
 .fc{font-size:12px;color:var(--sec)}
-.fbar{position:relative;height:8px;border-radius:4px;background:var(--raised)}
+.fbar{position:relative;height:6px;border-radius:3px;background:var(--raised)}
 .fbar::after{content:"";position:absolute;left:50%;top:-3px;bottom:-3px;width:1px;background:var(--line2)}
-.fbar i{position:absolute;top:0;bottom:0;border-radius:4px}
-.fbar i.pos{background:var(--safe)}.fbar i.neg{background:var(--neg)}
+.fbar i{position:absolute;top:0;bottom:0;border-radius:3px}
+.fbar i.pos{background:var(--blue)}.fbar i.neg{background:var(--mut)}
 .fz{font-size:12px;color:var(--sec);text-align:right}
+.pch{display:flex;justify-content:space-between;align-items:baseline;font-size:15px;font-weight:600;margin-bottom:8px}
+.pch .muted{font-size:12px;font-weight:500}.pch b{color:var(--bluehi)}
+.chart{display:block;width:100%;height:auto}
+.chart .g{stroke:rgba(255,255,255,.06);stroke-width:1}
+.chart .yl,.chart .xl{fill:var(--mut);font:500 9px Manrope,system-ui,sans-serif}
+.chart .yl{text-anchor:end}.chart .xl{text-anchor:middle}
+.chart .base{stroke:var(--mut);stroke-width:1;stroke-dasharray:3 3}
+.chart .ln{fill:none;stroke:var(--blue);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.chart .pt{fill:var(--blue)}.chart .last{fill:var(--bluehi);stroke:var(--bg);stroke-width:2}
+.chart .tip{fill:var(--raised);stroke:var(--line2)}.chart .tipt{fill:var(--bluehi);font:700 10px Manrope,system-ui,sans-serif;text-anchor:middle}
 
-.cols{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:16px;margin-top:20px;align-items:start}
-.box{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px 18px;margin-bottom:16px}
-.box h2{display:flex;justify-content:space-between;align-items:baseline;margin:0 0 8px;font-size:16px;line-height:24px;font-weight:600}
-.more-link{font-size:13px;font-weight:500;text-decoration:none}
+/* dashboard boxes */
+.cols{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:16px;margin-top:24px;align-items:start}
+.box{background:var(--card);border-radius:14px;padding:20px 24px;margin-bottom:16px}
+.box h2{display:flex;justify-content:space-between;align-items:baseline;margin:0 0 12px;font-size:16px;line-height:24px;font-weight:700}
+.more-link{font-size:13px;font-weight:600}
 .foot{font-size:12px;line-height:18px;color:var(--mut);margin:12px 0 0}
-.lbl{display:block;font-size:12px;color:var(--mut)}
-.why{display:block;font-size:13px;line-height:19px;color:var(--mut);font-weight:400}
+.lbl{display:block;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--mut)}
+.why{display:block;font-size:13px;line-height:19px;color:var(--mut);font-weight:500}
 .status{list-style:none;margin:0;padding:0}
-.status li{display:grid;grid-template-columns:10px 1fr;gap:12px;padding:9px 0;border-top:1px solid var(--line)}
-.status li:first-child{border-top:0}
-.status .mark{width:8px;height:8px;border-radius:4px;margin-top:7px;background:var(--mut)}
-.status .ok .mark{background:var(--safe)}.status .todo .mark{background:var(--act)}.status .warn .mark{background:var(--neg)}
-.moves .move{display:grid;grid-template-columns:44px minmax(0,1fr) auto;gap:12px;align-items:center;padding:10px 0;border-top:1px solid var(--line);color:inherit;text-decoration:none}
-.moves .move:first-child{border-top:0}
-.moves .move:hover .mt{color:var(--act)}
-.mimg{width:44px;height:52px;border-radius:10px;background:var(--photo);object-fit:cover;object-position:50% 0}
-.mv{font-size:13px;font-weight:500;color:var(--mut)}.mv.pos{color:var(--act)}
-
-.chase{margin:0 0 12px;padding:10px 12px;border-radius:10px;background:var(--closesoft);font-size:14px;line-height:20px}
-summary{list-style:none;cursor:pointer}summary::-webkit-details-marker{display:none}
-.chead,.crow>summary,.crow.flat{display:grid;grid-template-columns:48px 52px minmax(0,1fr) 92px 12px;gap:12px;align-items:center}
+.status li{display:grid;grid-template-columns:10px 1fr;gap:12px;padding:12px 0;border-top:1px solid var(--line)}
+.status li:first-child{border-top:0;padding-top:4px}
+.status .mark{width:8px;height:8px;border-radius:4px;margin-top:6px;background:var(--mut)}
+.status .todo .mark{background:var(--blue)}.status .warn .mark{background:var(--neg)}.status .ok .mark{background:var(--sec)}
+.moves .move{display:grid;grid-template-columns:48px minmax(0,1fr) auto;gap:14px;align-items:center;padding:12px 0;border-top:1px solid var(--line);color:inherit;text-decoration:none}
+.moves .move:first-child{border-top:0;padding-top:4px}
+.moves .move:hover .mt{color:var(--bluehi)}
+.mimg{width:48px;height:48px;border-radius:12px;background:var(--photo);object-fit:cover;object-position:50% 0}
+.mv{font-size:13px;font-weight:700;color:var(--mut);white-space:nowrap}.mv.pos{color:var(--bluehi)}
+.chase{margin:0 0 12px;padding:12px 14px;border-radius:12px;background:var(--bluesoft);font-size:14px;line-height:20px}
+summary{cursor:pointer}
+.crow>summary{list-style:none}.crow>summary::-webkit-details-marker{display:none}
+.chead,.crow>summary,.crow.flat{display:grid;grid-template-columns:48px 52px minmax(0,1fr) 84px 12px;gap:12px;align-items:center}
 .crow.flat{grid-template-columns:48px 52px minmax(0,1fr) auto;color:inherit;text-decoration:none}
-.chead{font-size:12px;color:var(--mut);padding:0 0 6px;border-bottom:1px solid var(--line)}
+.chead{font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--mut);padding:0 0 8px;border-bottom:1px solid var(--line)}
 .crow{border-bottom:1px solid var(--line)}.crows>.crow:last-child{border-bottom:0}
-.crow>summary,.crow.flat{padding:10px 0}
-.crow .cat{font-weight:600}
-.crow .pts{font-size:17px;font-weight:500}.of{font-size:12px;color:var(--mut);font-weight:400}
-.gaps{display:flex;flex-direction:column;font-size:13px;line-height:18px;min-width:0}
-.tag{justify-self:start;font-size:12px;font-weight:500;line-height:20px;padding:0 8px;border-radius:10px;background:var(--raised);color:var(--sec);white-space:nowrap}
-.tag.close{background:var(--closesoft);color:var(--close)}.tag.protect{background:var(--protectsoft);color:var(--protect)}
-.tag.safe{background:var(--safesoft);color:var(--safe)}
-.crow:hover .cat{color:var(--act)}
-.crow .more{padding:0 0 14px 60px;font-size:14px;color:var(--sec)}.more p{margin:8px 0 0}
-.chev{width:8px;height:8px;border-right:1.5px solid var(--mut);border-bottom:1.5px solid var(--mut);transform:translateY(-3px) rotate(45deg);transition:transform 180ms cubic-bezier(.22,1,.36,1);justify-self:end}
+.crow>summary,.crow.flat{padding:12px 0}
+.crow .cat{font-weight:700}
+.crow .pts{font-size:17px;font-weight:700}.of{font-size:12px;color:var(--mut);font-weight:500}
+.gaps{display:flex;flex-direction:column;font-size:13px;line-height:18px;min-width:0;color:var(--sec)}
+.tag{justify-self:start;display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:var(--mut);white-space:nowrap}
+.tag::before{content:"";width:6px;height:6px;border-radius:3px;background:currentColor}
+.tag.close{color:var(--bluehi)}.tag.protect{color:var(--ink)}.tag.protect::before{background:var(--blue)}
+.crow:hover .cat{color:var(--bluehi)}
+.crow .more{padding:0 0 16px 60px;font-size:14px;color:var(--sec)}.more p{margin:10px 0 0}
+.chev{width:8px;height:8px;border-right:1.5px solid var(--mut);border-bottom:1.5px solid var(--mut);transform:translateY(-3px) rotate(45deg);transition:transform 180ms var(--ease);justify-self:end}
 details[open]>summary>.chev{transform:translateY(1px) rotate(225deg)}
 .track-wrap{display:grid;grid-template-columns:auto 1fr auto;gap:10px;align-items:center;margin:4px 0 6px;font-size:11px;color:var(--mut)}
 .track{position:relative;height:24px}
 .track::before{content:"";position:absolute;left:0;right:0;top:50%;height:1px;background:var(--line2)}
 .track i,.track b{position:absolute;top:50%;border-radius:50%;transform:translate(-50%,-50%)}
 .track i{width:7px;height:7px;background:var(--dot)}
-.track b{width:13px;height:13px;background:var(--act);box-shadow:0 0 0 3px var(--card);z-index:1}
+.track b{width:13px;height:13px;background:var(--blue);box-shadow:0 0 0 3px var(--card);z-index:1}
 
 .sched{margin-top:16px}
-.days{display:grid;grid-template-columns:repeat(7,1fr);gap:6px}
-.day{border:1px solid var(--line);border-radius:10px;padding:6px 4px;display:flex;flex-direction:column;align-items:center}
-.day span{font-size:12px;color:var(--mut)}.day b{font-size:18px;line-height:26px;font-weight:500}
-.day.light{border-color:var(--safe);background:var(--safesoft)}.day.heavy{background:var(--raised)}
-.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;margin:0 -18px;padding:0 18px}
+.days{display:grid;grid-template-columns:repeat(7,1fr);gap:8px}
+.day{border-radius:12px;padding:8px 4px;display:flex;flex-direction:column;align-items:center;background:var(--bg)}
+.day span{font-size:12px;color:var(--mut)}.day b{font-size:20px;line-height:28px}
+.day.light{box-shadow:inset 0 0 0 1.5px var(--blue)}.day.light b{color:var(--bluehi)}.day.heavy b{color:var(--sec)}
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;margin:0 -24px;padding:0 24px}
 table{border-collapse:collapse;width:100%;font-size:13px}
-th,td{padding:8px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
-th{font-size:12px;color:var(--mut);font-weight:400}
+th,td{padding:10px 8px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+th{font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--mut)}
 th:first-child,td:first-child{position:sticky;left:0;background:var(--card);padding-left:0;z-index:1}
 tr:last-child td{border-bottom:0}td.num,th.num{text-align:right}
-tr.me td{background:var(--raised);font-weight:600}
-.badge{display:inline-block;margin-left:8px;padding:0 5px;border-radius:5px;font:500 11px/16px "Geist Mono",monospace;vertical-align:2px}
-.badge.out{background:var(--negsoft);color:var(--neg)}.badge.q{background:var(--protectsoft);color:var(--protect)}
+tr.me td{color:var(--bluehi);font-weight:700}
+.badge{display:inline-block;margin-left:8px;padding:0 6px;border-radius:4px;font-size:11px;font-weight:700;line-height:18px;vertical-align:2px}
+.badge.out{background:var(--neg);color:#fff}.badge.q{background:rgba(0,0,0,.55);color:var(--ink);box-shadow:inset 0 0 0 1px var(--line2)}
 .feed{list-style:none;margin:0;padding:0}
-.feed li{display:grid;grid-template-columns:130px 1fr;gap:4px 12px;padding:10px 0;border-bottom:1px solid var(--line);font-size:14px}
-.feed li:last-child{border-bottom:0}.feed .when{color:var(--mut);font-size:12px}.feed .team{font-weight:600}.feed .txs{grid-column:2}
-.rival{margin-left:8px;font-size:11px;font-weight:500;padding:0 6px;border-radius:8px;background:var(--closesoft);color:var(--close)}
-.tx{display:inline-block;width:40px;font:500 11px/16px "Geist Mono",monospace;color:var(--mut)}.tx.add{color:var(--safe)}.tx.drop{color:var(--neg)}
+.feed li{display:grid;grid-template-columns:130px 1fr;gap:4px 12px;padding:12px 0;border-bottom:1px solid var(--line);font-size:14px}
+.feed li:last-child{border-bottom:0}.feed .when{color:var(--mut);font-size:12px}.feed .team{font-weight:700}.feed .txs{grid-column:2}
+.rival{margin-left:8px;font-size:11px;font-weight:700;padding:0 6px;border-radius:4px;background:var(--bluesoft);color:var(--bluehi)}
+.tx{display:inline-block;width:40px;font-size:11px;font-weight:700;color:var(--mut);text-transform:uppercase}.tx.add{color:var(--bluehi)}.tx.drop{color:var(--neg)}
 .tabbar,.scrim{display:none}
 
-@media (max-width:1100px){.split{grid-template-columns:minmax(0,1fr) 300px}.cols{grid-template-columns:1fr}}
+@media (max-width:1180px){.split{grid-template-columns:minmax(0,1fr) 320px}.cols{grid-template-columns:1fr}.search{width:220px}}
 @media (max-width:900px){
 .app{grid-template-columns:1fr}.rail{display:none}
-.main{padding:18px 14px calc(88px + env(safe-area-inset-bottom))}
-.top{align-items:flex-start}.top h1{font-size:22px;line-height:28px}.stand .stand-sub{display:none}
-.tiles{grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.tile{padding:12px}.tl,.ts{font-size:12px;line-height:16px}.tv{font-size:26px;line-height:32px}.tile.name .tv{font-size:18px;line-height:32px}.tv small{font-size:16px}
-.tile.accent{grid-column:1/-1}
-.split{grid-template-columns:1fr}
-.grid{grid-template-columns:repeat(auto-fill,minmax(140px,1fr))}
-.panel{position:fixed;left:0;right:0;bottom:0;top:auto;max-height:86vh;border-radius:20px 20px 0 0;border-bottom:0;z-index:40;transform:translateY(105%);transition:transform 240ms cubic-bezier(.22,1,.36,1);padding-bottom:env(safe-area-inset-bottom)}
-.panel.open{transform:none;box-shadow:0 -12px 40px rgba(0,0,0,.45)}
-.pclose{display:grid;place-items:center;position:sticky;top:10px;margin:10px 10px -46px auto;width:36px;height:36px;border-radius:18px;border:0;background:var(--raised);color:var(--ink);z-index:2;cursor:pointer}
-.pclose .ic{width:18px;height:18px}
-.scrim{display:block;position:fixed;inset:0;background:rgba(3,7,15,.6);z-index:39}
+.main{padding:12px 16px calc(88px + env(safe-area-inset-bottom))}
+.topbar{height:auto;flex-wrap:wrap;gap:12px;margin-bottom:16px}.search{order:3;width:100%;height:48px}.search .sbtn{width:36px;height:36px}
+.teamchip{margin-left:0}.teamchip .tc span{display:none}.mono{width:40px;height:40px}
+.tiles{grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.tile{padding:12px;min-height:0}.tl,.ts{font-size:12px;line-height:16px}
+.tv{font-size:28px;line-height:34px}.tile.name .tv{font-size:20px}.tv small{font-size:14px}
+.tile.accent{grid-column:1/-1}.tico{width:48px;height:48px}
+.split{grid-template-columns:1fr;margin-top:24px}
+.pill{height:40px;padding:0 16px;font-size:12px}
+.grid{grid-template-columns:repeat(auto-fill,minmax(150px,1fr))}
+.panel{position:fixed;left:0;right:0;bottom:0;top:auto;max-height:88vh;border-radius:20px 20px 0 0;z-index:40;transform:translateY(105%);
+transition:transform 240ms var(--ease);padding-bottom:calc(12px + env(safe-area-inset-bottom))}
+.panel.open{transform:none;box-shadow:0 -12px 40px rgba(0,0,0,.6)}
+.scrim{display:block;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:39}
 .tabbar{display:grid;grid-template-columns:repeat(5,1fr);position:fixed;left:0;right:0;bottom:0;z-index:30;background:var(--rail);border-top:1px solid var(--line);padding:6px 4px calc(6px + env(safe-area-inset-bottom))}
-.tabbar a{display:flex;flex-direction:column;align-items:center;gap:2px;font-size:11px;line-height:14px;padding:6px 0;border-radius:10px}
-.tabbar a[aria-current]{color:var(--ink)}
+.tabbar a{display:flex;flex-direction:column;align-items:center;gap:2px;font-size:11px;line-height:14px;padding:6px 0;border-radius:10px;color:var(--sec)}
+.tabbar a[aria-current]{color:var(--ink)}.tabbar a[aria-current] .ic{color:var(--blue)}
 .crow .more{padding-left:0}
 .chead,.crow>summary{grid-template-columns:42px 44px minmax(0,1fr) auto 12px;gap:10px}
 .crow.flat{grid-template-columns:42px 44px minmax(0,1fr) auto;gap:10px}
 .chead span:nth-child(4){visibility:hidden}
 .feed li{grid-template-columns:1fr}.feed .txs{grid-column:1}
-.days{gap:4px}
+.days{gap:4px}.box{padding:16px}.scroll{margin:0 -16px;padding:0 16px}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style></head><body>
@@ -1391,9 +1650,13 @@ tr.me td{background:var(--raised);font-weight:600}
 <aside class="rail"><div class="brand">%%TEAM%%</div><nav aria-label="Views">%%NAV%%</nav>
 <div class="railfoot">Read-only Yahoo data, refreshed at most every %%CACHE%% minutes. Make every move in the Yahoo app.</div></aside>
 <div class="main">
-<header class="top"><div><h1 id="vtitle">Dashboard</h1>
-<div class="meta">%%DATE%% · updated %%NOW%% · <a href="/refresh">Refresh</a></div></div>
-<div class="stand"><span class="big"><b>%%SHORT%%</b>%%PTS%% pts</span><span class="stand-sub">%%TOP%%</span></div></header>
+<header class="topbar">
+<label class="search"><input type="search" id="q" placeholder="Search players" autocomplete="off" aria-label="Search players"><span class="sbtn">%%ISEARCH%%</span></label>
+<div class="vt"><b id="vtitle">Dashboard</b> · %%DATE%%</div>
+<div class="toolbar"><a class="iconbtn" href="/refresh" title="Refresh (updated %%NOW%%)" aria-label="Refresh, last updated %%NOW%%">%%IREFRESH%%</a>
+<a class="iconbtn" href="#categories" title="How the numbers work" aria-label="How the numbers work">%%IHELP%%</a>
+<div class="teamchip" title="%%TOP%%"><span class="mono" aria-hidden="true">%%MONO%%</span><span class="tc"><b>%%SHORT%%<small>%%PTS%% pts</small></b><span>%%STAND%%</span></span></div></div>
+</header>
 %%BODY%%
 </div>
 <nav class="tabbar" aria-label="Views">%%NAV%%</nav>
@@ -1426,13 +1689,28 @@ document.addEventListener("click",function(e){
   var c=e.target.closest(".card");
   if(c){var view=c.closest(".view").id.slice(2);select(view,c.dataset.pid,true);history.replaceState(null,"","#"+view+"/"+c.dataset.pid);return}
   var p=e.target.closest(".pill");
-  if(p){var v=p.closest(".view"),f=p.dataset.f,n=0;
+  if(p){var v=p.closest(".view");
     v.querySelectorAll(".pill").forEach(function(x){x.classList.toggle("on",x===p);x.setAttribute("aria-pressed",x===p)});
-    v.querySelectorAll(".card").forEach(function(k){var show=f==="all"||(f==="il"?k.dataset.il==="1":f==="inj"?k.dataset.inj==="1":k.dataset.pos.split(" ").indexOf(f)>=0);k.hidden=!show;if(show)n++});
-    v.querySelector(".empty").hidden=n>0;return}
+    applyFilter(v);return}
+  if(e.target.closest(".back")){closeSheet();var gv=e.target.closest(".view");if(gv)gv.querySelector(".gridcol").scrollIntoView({block:"start"});return}
   if(e.target.closest(".pclose")||e.target===scrim)closeSheet();
 });
 document.addEventListener("keydown",function(e){if(e.key==="Escape")closeSheet()});
+var q=document.getElementById("q");
+function applyFilter(v){
+  if(!v||!v.querySelector(".grid"))return;
+  var on=v.querySelector(".pill.on"),f=on?on.dataset.f:"all",term=(q.value||"").trim().toLowerCase(),n=0;
+  v.querySelectorAll(".card").forEach(function(k){
+    var show=f==="all"||(f==="il"?k.dataset.il==="1":f==="inj"?k.dataset.inj==="1":k.dataset.pos.split(" ").indexOf(f)>=0);
+    if(show&&term)show=k.querySelector(".cname").textContent.toLowerCase().indexOf(term)>=0;
+    k.hidden=!show;if(show)n++});
+  v.querySelector(".empty").hidden=n>0;
+}
+q.addEventListener("input",function(){
+  var cur=document.querySelector(".view:not([hidden])");
+  if(cur&&!cur.querySelector(".grid")&&q.value.trim()){location.hash="team";cur=document.getElementById("v-team")}
+  applyFilter(cur);
+});
 window.addEventListener("hashchange",route);route();
 })();
 </script>
@@ -1463,9 +1741,27 @@ class Cache:
 CACHE = Cache()
 
 
+THUMB_RE = __import__("re").compile(r"^/thumb/(\d{1,9})-(c|p)\.webp$")
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
+        if path.startswith("/thumb/"):
+            m = THUMB_RE.match(path)
+            f = thumb_path(m.group(1), m.group(2)) if m else None
+            if not f or not os.path.isfile(f):
+                self.send_error(404)
+                return
+            with open(f, "rb") as fh:
+                data = fh.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/webp")
+            self.send_header("Cache-Control", "max-age=86400")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if path.startswith("/refresh"):
             CACHE.get(force=True)
             back = OLD_PATHS.get(path[len("/refresh"):])

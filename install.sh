@@ -15,7 +15,7 @@ echo "IyEvdXNyL2Jpbi9lbnYgcHl0aG9uMwoiIiJESkIgbGluZXVwIGFkdmlzb3IgKHJlYWQtb25seS
 chmod 755 lineup_advisor.py
 [ -d .venv ] || python3 -m venv .venv
 .venv/bin/pip install -q --upgrade pip
-.venv/bin/pip install -q yahoo_fantasy_api yahoo_oauth requests
+.venv/bin/pip install -q yahoo_fantasy_api yahoo_oauth requests pillow
 
 if ! grep -q refresh_token oauth2.json 2>/dev/null; then
   echo "==> Yahoo app keys (from developer.yahoo.com/apps, app djb-lineup)"

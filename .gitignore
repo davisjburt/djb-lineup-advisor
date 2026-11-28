@@ -2,5 +2,6 @@ HANDOFF.md
 oauth2.json
 .env
 .last_alert
+.thumbs/
 .venv/
 __pycache__/

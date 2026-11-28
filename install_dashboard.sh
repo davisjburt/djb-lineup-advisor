@@ -6,6 +6,7 @@ DIR="$HOME/fantasy-lineup"
 U="$(id -un)"
 
 pkill -f "[d]ashboard.py --serve" || true   # stop any test copy
+"$DIR/.venv/bin/pip" install -q pillow       # player photo thumbnails
 
 sudo tee /etc/systemd/system/fantasy-dashboard.service >/dev/null <<UNIT
 [Unit]
