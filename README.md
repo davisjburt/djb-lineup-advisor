@@ -22,7 +22,7 @@ I make any lineup changes myself in the Yahoo app. The script never writes to Ya
 ## Files
 - `lineup_advisor.py`: the advisor (`--print` to preview, `--date YYYY-MM-DD` to check a given day).
 - `install.sh`: installs it on a Raspberry Pi with a venv and a systemd timer (09:00 and 16:30 America/Chicago).
-- `dashboard.py`: a small private site, reachable only over Tailscale. One page: Today (lineup status, injuries, rival moves), Moves worth making (IL stashes and add/drop pairs), Categories (tap one for what it takes), then collapsible Lineup and schedule, Free agents, League standings and League activity. It makes read-only calls, refreshes at most every 30 minutes, and lists every move as a suggestion.
+- `dashboard.py`: a small private site, reachable only over Tailscale. Sidebar views (phone: bottom bar): Dashboard (tiles, today, moves worth making, categories), My team and Free agents (headshot cards with filters and a detail panel), Categories (tap one for what it takes) and League (standings, transactions). Dark only.
 - `install_dashboard.sh`: installs `dashboard.py` as a systemd service on the Pi.
 - `access_watch.py`: a temporary hourly check that makes one read-only Yahoo call and sends a single ntfy push when API access goes live (HTTP 200), then stays quiet.
 

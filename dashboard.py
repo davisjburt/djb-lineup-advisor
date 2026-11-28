@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """DJB dashboard: a small private, action-first site with live Yahoo data.
 
-One page on the Pi's Tailscale address, top to bottom: Today (lineup status,
-injuries, rival moves), Moves worth making, Categories, then collapsible
-Lineup and schedule, Free agents, League standings and League activity.
-The old paths (/lineup, /players, ...) redirect to their section.
+One page on the Pi's Tailscale address with sidebar views (switched in the
+browser, no reload): Dashboard (tiles, today, moves, categories), My team and
+Free agents (headshot cards + a detail panel), Categories, League.
+The old paths (/lineup, /players, ...) redirect to their view.
 
 Yahoo rules: read-only API calls only, personal use for team DJB only. Data is
 cached and refreshed at most every CACHE_MIN minutes, so the API load stays
@@ -740,7 +740,10 @@ def stash_txt(d, s):
     a = d["avgs"].get(int(s["p"]["player_id"]), {})
     line = f'{stat(a.get("PTS"), "PTS")} PTS, {stat(a.get("3PTM"), "3PTM")} 3PTM, {stat(a.get("REB"), "REB")} REB a game'
     ret = f'ESPN expects him back around {s["ret"].strftime("%b %-d")}' if s["ret"] else "No return date from ESPN"
-    return f'{line}. {s["note"] + " " if s["note"] else ""}{ret}'.strip()
+    note = s["note"].strip()
+    if note and note[-1] not in ".!?":
+        note += "."
+    return f'{line}. {note + " " if note else ""}{ret}'.strip()
 
 
 def games_compare(i):
@@ -753,6 +756,25 @@ def games_compare(i):
 # ------------------------------------------------------------------ page
 STATUS = {"gain": ("Close", "close"), "defend": ("Protect", "protect"), "safe": ("Safe", "safe"),
           "far": ("Far off", "far"), "hold": ("Hold", "hold")}
+GROUPS = {"G": {"PG", "SG", "G"}, "F": {"SF", "PF", "F"}, "C": {"C"}}
+VIEWS = [("dashboard", "Dashboard"), ("team", "My team"), ("players", "Free agents"),
+         ("categories", "Categories"), ("league", "League")]
+ICONS = {  # 24px line icons, one stroke weight
+    "dashboard": '<rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/>'
+                 '<rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/>',
+    "team": '<circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c2.5 2.2 3.5 5 3.5 8s-1 5.8-3.5 8M12 4c-2.5 2.2-3.5 5-3.5 8s1 5.8 3.5 8"/>',
+    "players": '<circle cx="10" cy="8.5" r="3.5"/><path d="M3.5 19.5c.8-3.4 3.3-5.5 6.5-5.5s5.7 2.1 6.5 5.5M18 8v6M15 11h6"/>',
+    "categories": '<path d="M5 20V11M10 20V5M15 20v-7M20 20V8"/>',
+    "league": '<path d="M8 4h8v5a4 4 0 0 1-8 0V4zM8 6H5a3 3 0 0 0 3 4M16 6h3a3 3 0 0 1-3 4M12 13v4M8.5 20h7M10 17h4"/>',
+    "close": '<path d="M6 6l12 12M18 6L6 18"/>',
+}
+OLD_PATHS = {"/categories": "categories", "/lineup": "team", "/players": "players",
+             "/standings": "league", "/activity": "league"}
+
+
+def icon(name, cls="ic"):
+    return (f'<svg class="{cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" '
+            f'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{ICONS[name]}</svg>')
 
 
 def ordinal(n):
@@ -763,51 +785,38 @@ def plural(n, word):
     return f"{n} {word}{'' if n == 1 else 's'}"
 
 
-def track_html(c):
-    """Every team's season total as a dot on one line; yours is the big one."""
-    vals = [v for v in c["all"] + [c["val"]] if v is not None]
-    if not vals or c["val"] is None:
-        return ""
-    lo, hi = min(vals), max(vals)
-    span = (hi - lo) or 1
+def big_shot(url):
+    """Yahoo headshot URLs wrap the full-size cutout; use it for cards and the panel."""
+    i = (url or "").rfind("https://")
+    return url[i:] if i > 0 else url
 
-    def pos(v):
-        return 2 + 96 * (v - lo) / span
 
-    dots = "".join(f'<i style="left:{pos(v):.2f}%"></i>' for v in c["all"])
-    label = (f'{c["cat"]}: your total {total(c["val"], c["cat"])}. '
-             f'League range {total(lo, c["cat"])} to {total(hi, c["cat"])}')
-    return (f'<div class="track-wrap"><span class="end">{total(lo, c["cat"])}</span>'
-            f'<div class="track" role="img" aria-label="{esc(label)}">{dots}'
-            f'<b style="left:{pos(c["val"]):.2f}%"></b></div>'
-            f'<span class="end">{total(hi, c["cat"])}</span></div>')
+def img(d, p, cls):
+    small = d["shots"].get(int(p["player_id"]))
+    if not small:
+        return f'<span class="{cls} noimg" aria-hidden="true"></span>'
+    return (f'<img class="{cls}" src="{esc(big_shot(small))}" alt="" loading="lazy" referrerpolicy="no-referrer" '
+            f'onerror="this.onerror=null;this.src=\'{esc(small)}\'">')
 
 
 def standing(d):
-    """('Tied for 1st with MEB', 'MEB 70 · DJB 70 · james 67')."""
     me = d["me"]
     rows = sorted(d["rows"], key=lambda r: -r["total"])
     others = [r for r in rows if r is not me]
     place = 1 + sum(1 for r in others if r["total"] > me["total"])
     tied = [r["name"] for r in others if r["total"] == me["total"]]
     if tied:
-        head = f'Tied for {ordinal(place)} with {", ".join(tied)}'
+        head, short = f'Tied for {ordinal(place)} with {", ".join(tied)}', f'Tied {ordinal(place)}'
     elif place == 1 and others:
         head = f'1st, {me["total"] - others[0]["total"]:g} ahead of {others[0]["name"]}'
+        short = "1st"
     elif others:
         above = min((r for r in others if r["total"] > me["total"]), key=lambda r: r["total"])
-        head = f'{ordinal(place)}, {above["total"] - me["total"]:g} behind {above["name"]}'
+        head, short = f'{ordinal(place)}, {above["total"] - me["total"]:g} behind {above["name"]}', ordinal(place)
     else:
-        head = ordinal(place)
+        head = short = ordinal(place)
     top = " · ".join(f'{r["name"]} {r["total"]:g}' for r in rows[:3])
-    return head, top
-
-
-def section(sid, title, digest, body, open_=False, keep=True):
-    """One collapsible section. keep=True remembers open/closed per browser."""
-    return (f'<details class="sec" id="{sid}"{" open" if open_ else ""}{" data-keep" if keep else ""}>'
-            f'<summary><span class="t">{esc(title)}</span><span class="dg">{digest}</span>'
-            f'<span class="chev" aria-hidden="true"></span></summary><div class="body">{body}</div></details>')
+    return head, short, top
 
 
 def playing_today(d):
@@ -815,9 +824,120 @@ def playing_today(d):
             and team_code(p.get("editorial_team_abbr")) in d["games"]]
 
 
-# ------------------------------------------------------------------ sections
-def sec_today(d):
-    items = []  # (kind, html)
+def game_txt(d, p):
+    g = d["games"].get(team_code(p.get("editorial_team_abbr")))
+    if not g:
+        return "No game today"
+    vs = ("vs " if g["home"] else "@ ") + g["opp"]
+    if g["state"] == "in":
+        return f'{vs} · live, {g["detail"]}'
+    if g["state"] == "post":
+        return f'{vs} · final'
+    return f'{vs} · {g["time"]}'
+
+
+def group_of(p):
+    pos = set(p.get("eligible_positions", []))
+    return " ".join(k for k, v in GROUPS.items() if pos & v)
+
+
+def tile(label, value, sub="", cls=""):
+    return (f'<div class="tile {cls}"><div class="tl">{esc(label)}</div><div class="tv">{value}</div>'
+            + (f'<div class="ts">{sub}</div>' if sub else "") + '</div>')
+
+
+# ------------------------------------------------------------------ cards and panels
+def card(d, p, view, extra=""):
+    st = eff_status(p, d["inj"])
+    il = p.get("selected_position") in IL_SLOTS
+    pid = p["player_id"]
+    return (f'<button type="button" class="card" data-pid="{pid}" data-pos="{group_of(p)}" '
+            f'data-il="{1 if il else 0}" data-inj="{1 if st else 0}" aria-controls="panel-{view}">'
+            f'<span class="cimg">{img(d, p, "cphoto")}{badge(st)}</span>'
+            f'<span class="cname">{esc(p["name"])}</span>'
+            f'<span class="csub">{esc(positions_of(p))} · {esc(p.get("editorial_team_abbr", ""))}</span>'
+            f'<span class="cgame">{esc(game_txt(d, p)) if not il else "On IL"}</span>{extra}</button>')
+
+
+def fit_bars(d, pid):
+    rows = []
+    for c in CAT_NAMES:
+        z = d["per_cat"].get(c, {}).get(pid)
+        if z is None:
+            continue
+        w = min(abs(z), 2.5) / 2.5 * 50
+        side = "pos" if z >= 0 else "neg"
+        left = 50 if z >= 0 else 50 - w
+        rows.append(f'<div class="fit"><span class="fc">{c}</span><span class="fbar"><i class="{side}" '
+                    f'style="left:{left:.1f}%;width:{w:.1f}%"></i></span><span class="fz">{z:+.1f}</span></div>')
+    if not rows:
+        return ""
+    v = d["value"].get(pid)
+    return (f'<div class="pblock"><div class="pbh"><span>Fit for your team</span>'
+            + (f'<b>{v:+.1f}</b>' if v is not None else "") + f'</div>{"".join(rows)}'
+            '<p class="foot">How far above (green) or below (red) an average player in this pool he is per game, '
+            'by category. Percentages are weighted by attempts.</p></div>')
+
+
+def panel(d, p, view):
+    pid = int(p["player_id"])
+    st = eff_status(p, d["inj"])
+    e = d["inj"].get(norm_name(p["name"])) or {}
+    code = team_code(p.get("editorial_team_abbr"))
+    a = d["avgs"].get(pid, {})
+    notes = []
+    if st:
+        ret = f' ESPN expects him back around {e["ret"].strftime("%b %-d")}.' if e.get("ret") else ""
+        note = (e.get("note") or "").strip()
+        if note and note[-1] not in ".!?":
+            note += "."
+        notes.append(f'<p class="pnote warn">Listed {esc(st)}. {esc(note)}{ret}</p>')
+    if view == "team":
+        cur = p.get("selected_position", BENCH)
+        new = d["plan_pos"].get(p["player_id"], cur)
+        slot = f'{esc(cur)} → <b>{esc(new)}</b> (suggested)' if new != cur else esc(cur)
+        notes.append(f'<p class="pnote">Slot today: {slot}</p>')
+    else:
+        for i in d["ideas"]:
+            if i["add"]["player_id"] == p["player_id"]:
+                notes.append(f'<p class="pnote act">Best swap: drop <b>{esc(i["drop"]["name"])}</b>, '
+                             f'{pts_txt(i["net"])} roto by the end of next week ({esc(delta_txt(i))}).</p>')
+        for s in d["stash"]:
+            if s["p"]["player_id"] == p["player_id"]:
+                notes.append(f'<p class="pnote act">Can go straight into your open IL slot, no drop needed.</p>')
+        w = waiver_txt(d, p)
+        if w:
+            notes.append(f'<p class="pnote warn">{esc(w)}.</p>')
+        notes.append(f'<p class="pnote">{p.get("percent_owned", 0)}% owned in Yahoo leagues</p>')
+    kv = "".join(f'<div><span>{c}</span><b>{stat(a.get(c), c)}</b></div>' for c in CAT_NAMES)
+    return (f'<div class="panel-body" data-pid="{p["player_id"]}" hidden>'
+            f'<div class="pphoto">{img(d, p, "pimg")}</div>'
+            f'<h2 class="pname">{esc(p["name"])}{badge(st)}</h2>'
+            f'<div class="ppos">{esc(positions_of(p))} · {esc(p.get("editorial_team_abbr", ""))}</div>'
+            f'<div class="chips"><span class="chip">{esc(game_txt(d, p))}</span>'
+            f'<span class="chip">{d["wk_this"].get(code, 0)} games left this week</span>'
+            f'<span class="chip">{d["wk_next"].get(code, 0)} next week</span></div>'
+            + "".join(notes)
+            + f'<div class="pblock"><div class="pbh"><span>Season averages</span></div><div class="kv">{kv}</div></div>'
+            + fit_bars(d, pid) + '</div>')
+
+
+def grid_view(d, view, players, pills, tiles_html, after=""):
+    cards = "".join(card(d, p, view) for p in players)
+    panels = "".join(panel(d, p, view) for p in players)
+    pills_html = "".join(f'<button type="button" class="pill{" on" if i == 0 else ""}" data-f="{f}">{esc(lbl)}</button>'
+                         for i, (f, lbl) in enumerate(pills))
+    return (f'<div class="tiles">{tiles_html}</div>'
+            f'<div class="split"><div class="gridcol"><div class="pills" role="group" aria-label="Filter">{pills_html}</div>'
+            f'<div class="grid">{cards}</div><p class="empty" hidden>No players match this filter.</p>{after}</div>'
+            f'<aside class="panel" id="panel-{view}" aria-label="Player details">'
+            f'<button type="button" class="pclose" aria-label="Close details">{icon("close")}</button>'
+            f'{panels}</aside></div>')
+
+
+# ------------------------------------------------------------------ views
+def today_list(d):
+    items = []
     if d["moves"]:
         for m in d["moves"]:
             items.append(("todo", f'Move <b>{esc(m["name"])}</b> {esc(m["old"])} → {esc(m["new"])}'
@@ -828,22 +948,19 @@ def sec_today(d):
             active = [p for p in playing if d["plan_pos"].get(p["player_id"], p.get("selected_position"))
                       not in NON_STARTING]
             extra = "" if len(active) == len(playing) else f'. {len(playing) - len(active)} sit for lack of a slot'
-            items.append(("ok", f'Lineup set: {len(active)} of {plural(len(playing), "player")} '
-                                f'with games {"is" if len(playing) == 1 else "are"} active{extra}'))
+            items.append(("ok", f'Lineup set: {len(active)} of {plural(len(playing), "player")} with games '
+                                f'{"is" if len(playing) == 1 else "are"} active{extra}'))
         else:
             items.append(("ok", "None of your players have games today"))
-
     for p in d["roster"]:
         if p.get("selected_position") in IL_SLOTS:
             continue
         st = eff_status(p, d["inj"])
-        if not st:
-            continue
-        playing = team_code(p.get("editorial_team_abbr")) in d["games"]
-        why = ("Keep him out of an active slot" if st in OUT_STATUSES
-               else "Check news before tip-off" if playing else "No game today")
-        items.append(("warn", f'<b>{esc(p["name"])}</b> is listed {esc(st)}<span class="why">{why}</span>'))
-
+        if st:
+            playing = team_code(p.get("editorial_team_abbr")) in d["games"]
+            why = ("Keep him out of an active slot" if st in OUT_STATUSES
+                   else "Check news before tip-off" if playing else "No game today")
+            items.append(("warn", f'<b>{esc(p["name"])}</b> is listed {esc(st)}<span class="why">{why}</span>'))
     me = d["me"]
     rivals = {r["key"] for r in d["rows"] if r is not me and abs(r["rank"] - me["rank"]) <= 3}
     since = d["built"] - dt.timedelta(days=1)
@@ -856,58 +973,62 @@ def sec_today(d):
                              f'{esc(m["player"])} ({esc(m["nba"])})' for m in rm)
             items.append(("info", f'<b>{esc(rm[0]["team"])}</b> {what}'
                                   f'<span class="why">{t["when"].strftime("%a %-I:%M %p")}</span>'))
-
-    lis = "".join(f'<li class="{k}"><span class="mark" aria-hidden="true"></span><div>{h}</div></li>'
-                  for k, h in items)
-    return f'<section class="sec today" id="today"><h2>Today</h2><ul class="status">{lis}</ul></section>'
+    return "".join(f'<li class="{k}"><span class="mark" aria-hidden="true"></span><div>{h}</div></li>' for k, h in items)
 
 
-def sec_moves(d):
+def moves_list(d):
     rows = []
     for s in d["stash"]:
         p = s["p"]
         w = waiver_txt(d, p)
-        body = (f'{player_cell(d, p, badge(s["status"]))}'
-                f'<p>{esc(stash_txt(d, s))}.</p>'
-                f'<p>You have {plural(d["open_il"], "open IL slot")}, so no drop is needed now. '
-                f'Activating him when he\'s healthy will need a drop.</p>'
-                + (f'<p class="warn-txt">{esc(w)}.</p>' if w else ""))
-        rows.append(f'<details class="row"><summary><span class="what">Add <b>{esc(p["name"])}</b> to IL</span>'
-                    f'<span class="note">no drop needed</span><span class="chev" aria-hidden="true"></span></summary>'
-                    f'<div class="more">{body}</div></details>')
+        rows.append(
+            f'<a class="move" href="#players/{p["player_id"]}">{img(d, p, "mimg")}'
+            f'<span class="mt">Add <b>{esc(p["name"])}</b> to IL<span class="why">{esc(stash_txt(d, s))}.'
+            f'{" " + esc(w) + "." if w else ""} No drop needed now.</span></span>'
+            f'<span class="mv">IL</span></a>')
     for i in d["ideas"]:
         a, dr = i["add"], i["drop"]
         w = waiver_txt(d, a)
-        body = (f'<div class="pair"><div><span class="lbl">Add</span>{player_cell(d, a, badge(i["add_status"]))}</div>'
-                f'<div><span class="lbl">Drop</span>{player_cell(d, dr)}</div></div>'
-                f'<p>Projected by the end of next week: {esc(delta_txt(i))}.</p>'
-                f'<p>{esc(games_compare(i))}.</p>'
-                + (f'<p>Listed {esc(i["add_status"])}, so his games are discounted.</p>' if i["add_status"] else "")
-                + (f'<p class="warn-txt">{esc(w)}.</p>' if w else ""))
-        rows.append(f'<details class="row"><summary><span class="what">Add <b>{esc(a["name"])}</b>, '
-                    f'drop <b>{esc(dr["name"])}</b></span><span class="note pos">{pts_txt(i["net"])} roto</span>'
-                    f'<span class="chev" aria-hidden="true"></span></summary><div class="more">{body}</div></details>')
+        rows.append(
+            f'<a class="move" href="#players/{a["player_id"]}">{img(d, a, "mimg")}'
+            f'<span class="mt">Add <b>{esc(a["name"])}</b>, drop <b>{esc(dr["name"])}</b>'
+            f'<span class="why">{esc(delta_txt(i))}. {esc(games_compare(i))}.'
+            f'{" Listed " + esc(i["add_status"]) + ", so his games are discounted." if i["add_status"] else ""}'
+            f'{" " + esc(w) + "." if w else ""}</span></span>'
+            f'<span class="mv pos">{pts_txt(i["net"])} roto</span></a>')
     if not rows:
-        return section("moves", "Moves worth making", "Nothing worth doing right now",
-                       '<p class="muted">No pickup is projected to gain a roto point by the end of next week, '
-                       'and no injured free agent is worth an IL stash.</p>', keep=False)
-    foot = ('<p class="foot">Projections run through the end of next week at every team\'s current pace. '
-            'Drop candidates are your five lowest-value players off IL, bench included. '
-            'Players listed Out aren\'t suggested as adds. Make every move yourself in the Yahoo app.</p>')
-    return section("moves", "Moves worth making", plural(len(rows), "idea"),
-                   f'<div class="rows">{"".join(rows)}</div>{foot}', open_=True, keep=False)
+        return '<p class="muted pad">No pickup is projected to gain a roto point by the end of next week.</p>'
+    return "".join(rows)
 
 
-def sec_categories(d):
+def track_html(c):
+    vals = [v for v in c["all"] + [c["val"]] if v is not None]
+    if not vals or c["val"] is None:
+        return ""
+    lo, hi = min(vals), max(vals)
+    span = (hi - lo) or 1
+
+    def pos(v):
+        return 2 + 96 * (v - lo) / span
+
+    dots = "".join(f'<i style="left:{pos(v):.2f}%"></i>' for v in c["all"])
+    label = f'{c["cat"]}: your total {total(c["val"], c["cat"])}. League range {total(lo, c["cat"])} to {total(hi, c["cat"])}'
+    return (f'<div class="track-wrap"><span class="end">{total(lo, c["cat"])}</span>'
+            f'<div class="track" role="img" aria-label="{esc(label)}">{dots}<b style="left:{pos(c["val"]):.2f}%"></b></div>'
+            f'<span class="end">{total(hi, c["cat"])}</span></div>')
+
+
+def cat_rows(d, detail=True):
     rows = []
     for c in d["plans"]:
         cat = c["cat"]
         label, cls = STATUS[c["status"]]
-        up = ("Leading the league" if c["above"] is None else
-              f'+{gap_fmt(c["above"]["vals"][cat] - c["val"], cat)} to pass {esc(c["above"]["name"])}') \
-            if c["val"] is not None else "–"
-        down = ("" if c["below"] is None or c["val"] is None else
-                f'{gap_fmt(c["val"] - c["below"]["vals"][cat], cat)} ahead of {esc(c["below"]["name"])}')
+        if c["val"] is None:
+            up, down = "–", ""
+        else:
+            up = ("Leading the league" if c["above"] is None else
+                  f'+{gap_fmt(c["above"]["vals"][cat] - c["val"], cat)} to pass {esc(c["above"]["name"])}')
+            down = "" if c["below"] is None else f'{gap_fmt(c["val"] - c["below"]["vals"][cat], cat)} ahead of {esc(c["below"]["name"])}'
         pts = "–" if c["pts"] is None else f'{c["pts"]:g}'
         more = [track_html(c)]
         if c["gain"]:
@@ -923,164 +1044,151 @@ def sec_categories(d):
                          key=lambda p: d["per_cat"][cat][int(p["player_id"])], reverse=True)[:3]
         if fa_help and c["status"] in ("gain", "defend", "hold"):
             more.append(f'<p><span class="lbl">Free agents who help</span>{esc(names(fa_help))}</p>')
-        rows.append(
-            f'<details class="crow" id="cat-{cat.replace("%", "pct")}"><summary>'
-            f'<span class="cat">{esc(cat)}</span>'
-            f'<span class="pts">{pts}<span class="of">/{len(d["rows"])}</span></span>'
-            f'<span class="gaps"><span>{up}</span><span class="muted">{down}</span></span>'
-            f'<span class="tag {cls}">{label}</span><span class="chev" aria-hidden="true"></span></summary>'
-            f'<div class="more">{"".join(more)}</div></details>')
+        summ = (f'<span class="cat">{esc(cat)}</span><span class="pts">{pts}<span class="of">/{len(d["rows"])}</span></span>'
+                f'<span class="gaps"><span>{up}</span><span class="muted">{down}</span></span>'
+                f'<span class="tag {cls}">{label}</span>')
+        if detail:
+            rows.append(f'<details class="crow"><summary>{summ}<span class="chev" aria-hidden="true"></span></summary>'
+                        f'<div class="more">{"".join(more)}</div></details>')
+        else:
+            rows.append(f'<a class="crow flat" href="#categories">{summ}</a>')
+    return "".join(rows)
 
-    # The team sitting just above you in the most close categories.
-    chase, note = {}, ""
+
+def chase_note(d):
+    chase = {}
     for c in d["plans"]:
         if c["above"] is not None and c["gain_games"] is not None and c["gain_games"] <= 1.5 * CLOSE_GAMES:
             chase.setdefault(c["above"]["key"], []).append(c)
-    if chase:
-        _, cats = max(chase.items(), key=lambda kv: len(kv[1]))
-        if len(cats) >= 2:
-            both = "both" if len(cats) == 2 else f"all {len(cats)}"
-            note = (f'<p class="chase"><b>{esc(cats[0]["above"]["name"])}</b> is just above you in '
-                    f'{esc(" and ".join(c["cat"] for c in cats))}. Passing them in {both} is worth '
-                    f'+{len(cats)} roto points.</p>')
-
-    groups = []
-    for status, word in (("gain", "Close"), ("defend", "Protect")):
-        cs = [c["cat"] for c in d["plans"] if c["status"] == status]
-        if cs:
-            groups.append(f'{word}: {", ".join(cs)}')
-    digest = esc(" · ".join(groups) or "Nothing close either way")
-    head = ('<div class="chead" aria-hidden="true"><span>Cat</span><span>Pts</span><span>Gap</span>'
-            '<span>Status</span><span></span></div>')
-    return section("categories", "Categories", digest,
-                   f'{note}{head}<div class="crows">{"".join(rows)}</div>'
-                   '<p class="foot">Tap a category for what it takes. Close and Protect mean a point could '
-                   'change hands within about two days of games.</p>', open_=True)
+    if not chase:
+        return ""
+    _, cats = max(chase.items(), key=lambda kv: len(kv[1]))
+    if len(cats) < 2:
+        return ""
+    both = "both" if len(cats) == 2 else f"all {len(cats)}"
+    return (f'<p class="chase"><b>{esc(cats[0]["above"]["name"])}</b> is just above you in '
+            f'{esc(" and ".join(c["cat"] for c in cats))}. Passing them in {both} is worth +{len(cats)} roto points.</p>')
 
 
-def sec_lineup(d):
+def view_dashboard(d):
+    head, short, top = standing(d)
+    playing = playing_today(d)
+    active = [p for p in playing if d["plan_pos"].get(p["player_id"], p.get("selected_position")) not in NON_STARTING]
+    n_moves = len(d["stash"]) + len(d["ideas"])
+    close = [c["cat"] for c in d["plans"] if c["status"] == "gain"]
+    tiles = (tile("Roto points", f'{d["me"]["total"]:g}', esc(head))
+             + tile("Playing today", f'{len(active)}<small>/{len(playing)}</small>',
+                    f'{plural(len(d["moves"]), "change")} needed' if d["moves"] else "Lineup set")
+             + tile("Points within reach", str(len(close)), esc(", ".join(close)) or "None close")
+             + f'<a class="tile accent" href="#moves"><span class="tico">{icon("players")}</span>'
+               f'<span><span class="tv sm">{plural(n_moves, "move")}</span>'
+               f'<span class="ts">worth making</span></span></a>')
+    return (f'<div class="tiles">{tiles}</div><div class="cols">'
+            f'<div class="col"><div class="box"><h2>Today</h2><ul class="status">{today_list(d)}</ul></div>'
+            f'<div class="box" id="moves"><h2>Moves worth making</h2><div class="moves">{moves_list(d)}</div>'
+            '<p class="foot pad">Projections run through the end of next week at every team\'s pace. Drop candidates are '
+            'your five lowest-value players off IL, bench included. Make every move in the Yahoo app.</p></div></div>'
+            f'<div class="col"><div class="box"><h2>Categories <a class="more-link" href="#categories">Details</a></h2>'
+            f'{chase_note(d)}<div class="crows">{cat_rows(d, detail=False)}</div></div></div></div>')
+
+
+def view_team(d):
     slot_order = {s: i for i, s in enumerate(
         [s for s in d["positions"] if s not in NON_STARTING] + ["BN", "IL", "IL+", "IR", "NA"])}
-
-    def sort_key(p):
-        pos = d["plan_pos"].get(p["player_id"], p.get("selected_position", BENCH))
-        return (slot_order.get(pos, 99), p["name"])
-
-    trs = []
-    for p in sorted(d["roster"], key=sort_key):
-        pid = p["player_id"]
-        code = team_code(p.get("editorial_team_abbr"))
-        cur = p.get("selected_position", BENCH)
-        new = d["plan_pos"].get(pid, cur)
-        slot = f'<span class="was">{esc(cur)}</span> → <b>{esc(new)}</b>' if new != cur else esc(cur)
-        a = d["avgs"].get(int(pid), {})
-        trs.append(
-            f'<tr class="{"chg" if new != cur else ""}"><td>{player_cell(d, p, badge(eff_status(p, d["inj"])))}</td>'
-            f'<td class="slot">{slot}</td><td>{game_cell(d, code)}</td>'
-            f'<td class="num">{d["wk_this"].get(code, 0)}</td><td class="num">{d["wk_next"].get(code, 0)}</td>'
-            + "".join(f'<td class="num">{stat(a.get(c), c)}</td>' for c in CAT_NAMES) + "</tr>")
+    roster = sorted(d["roster"], key=lambda p: (slot_order.get(
+        d["plan_pos"].get(p["player_id"], p.get("selected_position", BENCH)), 99), p["name"]))
+    non_il = [p for p in roster if p.get("selected_position") not in IL_SLOTS]
+    il = len(roster) - len(non_il)
+    il_cap = sum(int(i.get("count", 0)) for k, i in d["positions"].items() if k in IL_SLOTS)
+    playing = playing_today(d)
+    tiles = (tile("Roster", f'{len(non_il)}', f'plus {il} of {il_cap} IL')
+             + tile("Playing today", str(len(playing)), "players with games")
+             + tile("Open IL slots", str(d["open_il"]), "" if d["open_il"] else "IL is full"))
+    if d["stash"]:
+        s = d["stash"][0]["p"]
+        tiles += (f'<a class="tile accent" href="#players/{s["player_id"]}"><span class="tico">{icon("players")}</span>'
+                  f'<span><span class="tv sm">Stash {esc(s["name"].split()[-1])}</span>'
+                  f'<span class="ts">on IL, no drop needed</span></span></a>')
     nm = d["next_mon"]
     counts = [d["per_day"].get(nm + dt.timedelta(i), 0) for i in range(7)]
-    days = "".join(
-        f'<div class="day{" light" if n <= 5 else (" heavy" if n >= 10 else "")}">'
-        f'<span>{(nm + dt.timedelta(i)).strftime("%a")}</span><b>{n}</b></div>' for i, n in enumerate(counts))
-    four = sorted(c for c, n in d["wk_next"].items() if n >= 4)
-    busiest = max(range(7), key=lambda i: counts[i])
-    digest = (f'{plural(len(playing_today(d)), "player")} today · next week busiest '
-              f'{(nm + dt.timedelta(busiest)).strftime("%a")} ({counts[busiest]} games)')
-    body = (f'<div class="scroll"><table><thead><tr><th>Player</th><th>Slot</th><th>Today</th>'
-            f'<th class="num">This wk</th><th class="num">Next wk</th>{stat_heads()}</tr></thead>'
-            f'<tbody>{"".join(trs)}</tbody></table></div>'
-            f'<h3>Next week, {nm.strftime("%b %-d")} to {(nm + dt.timedelta(6)).strftime("%b %-d")}</h3>'
-            f'<div class="days">{days}</div>'
-            f'<p class="foot">NBA games per night; light nights are the easiest to fill. '
-            f'Teams with 4 games: {esc(", ".join(four)) or "none"}.</p>')
-    return section("lineup", "Lineup and schedule", esc(digest), body)
+    days = "".join(f'<div class="day{" light" if n <= 5 else (" heavy" if n >= 10 else "")}">'
+                   f'<span>{(nm + dt.timedelta(i)).strftime("%a")}</span><b>{n}</b></div>' for i, n in enumerate(counts))
+    after = (f'<div class="box sched"><h2>Next week, {nm.strftime("%b %-d")} to {(nm + dt.timedelta(6)).strftime("%b %-d")}</h2>'
+             f'<div class="days">{days}</div><p class="foot pad">NBA games per night; light nights are the easiest to fill.</p></div>')
+    pills = [("all", "All"), ("G", "Guards"), ("F", "Forwards"), ("C", "Centers"), ("il", "IL")]
+    return grid_view(d, "team", roster, pills, tiles, after)
 
 
-def sec_free_agents(d):
-    weak = [c["cat"] for c in sorted(d["plans"], key=lambda c: c["pts"] or 0)[:3]]
-    fa = sorted(d["fa"], key=lambda p: d["value"].get(int(p["player_id"]), -99), reverse=True)
-    trs = []
-    for p in fa:
-        pid = int(p["player_id"])
-        a = d["avgs"].get(pid, {})
-        helps = [c for c in weak if d["per_cat"].get(c, {}).get(pid, 0) > 0.5]
-        tag = f'<span class="helps">Helps {esc(", ".join(helps))}</span>' if helps else ""
-        if p["name"] in d["drops"]:
-            tag += '<span class="helps muted">May be on waivers</span>'
-        code = team_code(p.get("editorial_team_abbr"))
-        meta = (f'{esc(p.get("editorial_team_abbr", ""))} · {esc(positions_of(p))} · '
-                f'{p.get("percent_owned", 0)}% owned')
-        trs.append(
-            f'<tr><td>{player_cell(d, p, badge(eff_status(p, d["inj"])) + tag, meta)}</td>'
-            f'<td class="num">{d["value"].get(pid, 0):+.1f}</td><td class="num">{d["wk_this"].get(code, 0)}</td>'
-            f'<td class="num">{d["wk_next"].get(code, 0)}</td>'
-            + "".join(f'<td class="num">{stat(a.get(c), c)}</td>' for c in CAT_NAMES) + "</tr>")
-    digest = f'Best fit: {esc(fa[0]["name"])}' if fa else "None loaded"
-    body = (f'<div class="scroll"><table><thead><tr><th>Player</th><th class="num">Value</th>'
-            f'<th class="num">This wk</th><th class="num">Next wk</th>{stat_heads()}</tr></thead>'
-            f'<tbody>{"".join(trs)}</tbody></table></div>'
-            '<p class="foot">Yahoo\'s top 25 available players, sorted by value for your team. '
-            '"Helps" marks players strong in your three weakest categories.</p>')
-    return section("players", "Free agents", digest, body)
+def view_players(d):
+    pool, seen = [], set()
+    for p in [s["p"] for s in d["stash"]] + sorted(d["fa"], key=lambda p: d["value"].get(int(p["player_id"]), -99),
+                                                   reverse=True):
+        if p["player_id"] not in seen:
+            seen.add(p["player_id"])
+            pool.append(p)
+    best = next((p for p in pool if eff_status(p, d["inj"]) not in OUT_STATUSES), None)
+    tiles = (tile("Available", str(len(pool)), "Yahoo's top free agents")
+             + tile("Best fit", esc(best["name"].split()[-1]) if best else "–",
+                    f'value {d["value"].get(int(best["player_id"]), 0):+.1f}' if best else "", "name")
+             + tile("IL stash options", str(len(d["stash"])),
+                    f'{plural(d["open_il"], "open slot")}'))
+    pills = [("all", "All"), ("G", "Guards"), ("F", "Forwards"), ("C", "Centers"), ("inj", "Injured")]
+    return grid_view(d, "players", pool, pills, tiles)
 
 
-def sec_standings(d):
+def view_categories(d):
+    groups = []
+    for status, word in (("gain", "Close"), ("defend", "Protect"), ("safe", "Safe")):
+        cs = [c["cat"] for c in d["plans"] if c["status"] == status]
+        groups.append(tile(word, str(len(cs)), esc(", ".join(cs)) or "None"))
+    head = ('<div class="chead" aria-hidden="true"><span>Cat</span><span>Pts</span><span>Gap</span>'
+            '<span>Status</span><span></span></div>')
+    return (f'<div class="tiles">{"".join(groups)}</div><div class="box">{chase_note(d)}{head}'
+            f'<div class="crows">{cat_rows(d)}</div><p class="foot pad">Tap a category for what it takes. Close and '
+            'Protect mean a point could change hands within about two days of games.</p></div>')
+
+
+def view_league(d):
     me = d["me"]
 
     def pts(v):
         return "" if v is None else f"{v:g}"
 
-    roto = "".join(
-        f'<tr class="{"me" if r is me else ""}"><td>{r["rank"]}. {esc(r["name"])}</td>'
-        f'<td class="num strong">{r["total"]:g}</td>'
-        + "".join(f'<td class="num">{pts(r["pts"][c])}</td>' for c in CAT_NAMES) + "</tr>" for r in d["rows"])
-    totals = "".join(
-        f'<tr class="{"me" if r is me else ""}"><td>{esc(r["name"])}</td><td class="num">{total(r["gp"], "GP")}</td>'
-        + "".join(f'<td class="num">{total(r["vals"][c], c)}</td>' for c in CAT_NAMES) + "</tr>" for r in d["rows"])
-    body = (f'<h3>Roto points</h3><div class="scroll"><table><thead><tr><th>Team</th><th class="num">Pts</th>'
-            f'{stat_heads()}</tr></thead><tbody>{roto}</tbody></table></div>'
-            f'<h3>Season totals</h3><div class="scroll"><table><thead><tr><th>Team</th><th class="num">GP</th>'
-            f'{stat_heads()}</tr></thead><tbody>{totals}</tbody></table></div>')
-    return section("standings", "League standings", esc(standing(d)[1]), body)
-
-
-def sec_activity(d):
-    me = d["me"]
+    roto = "".join(f'<tr class="{"me" if r is me else ""}"><td>{r["rank"]}. {esc(r["name"])}</td>'
+                   f'<td class="num strong">{r["total"]:g}</td>'
+                   + "".join(f'<td class="num">{pts(r["pts"][c])}</td>' for c in CAT_NAMES) + "</tr>" for r in d["rows"])
+    totals = "".join(f'<tr class="{"me" if r is me else ""}"><td>{esc(r["name"])}</td><td class="num">{total(r["gp"], "GP")}</td>'
+                     + "".join(f'<td class="num">{total(r["vals"][c], c)}</td>' for c in CAT_NAMES) + "</tr>"
+                     for r in d["rows"])
     rivals = {r["key"] for r in d["rows"] if r is not me and abs(r["rank"] - me["rank"]) <= 3}
-    items = []
+    feed = []
     for t in d["activity"]:
         lines = "".join(f'<div><span class="tx {esc(m["type"])}">{esc(m["type"])}</span> {esc(m["player"])} '
                         f'<span class="muted">{esc(m["nba"])}</span></div>' for m in t["moves"])
         team = next((m["team"] for m in t["moves"] if m["team"]), "")
         rival = '<span class="rival">Rival</span>' if any(m["team_key"] in rivals for m in t["moves"]) else ""
-        items.append(f'<li><div class="when">{t["when"].strftime("%b %-d, %-I:%M %p")}</div>'
-                     f'<div class="team">{esc(team)}{rival}</div><div class="txs">{lines}</div></li>')
-    if d["activity"]:
-        t = d["activity"][0]
-        m = t["moves"][0] if t["moves"] else {}
-        verb = {"add": "added", "drop": "dropped", "trade": "traded"}.get(m.get("type"), m.get("type", ""))
-        digest = (f'Latest: {esc(m.get("team", ""))} {esc(verb)} {esc(m.get("player", ""))}, '
-                  f'{t["when"].strftime("%b %-d")}') if m else ""
-    else:
-        digest = "No recent transactions"
-    body = (f'<ul class="feed">{"".join(items)}</ul>' if items else '<p class="muted">No recent transactions</p>')
-    return section("activity", "League activity", digest,
-                   body + '<p class="foot">Rivals are the teams within 3 places of you.</p>')
-
-
-OLD_PATHS = {"/categories": "categories", "/lineup": "lineup", "/players": "players",
-             "/standings": "standings", "/activity": "activity"}
+        feed.append(f'<li><div class="when">{t["when"].strftime("%b %-d, %-I:%M %p")}</div>'
+                    f'<div class="team">{esc(team)}{rival}</div><div class="txs">{lines}</div></li>')
+    feed_html = f'<ul class="feed">{"".join(feed)}</ul>' if feed else '<p class="muted pad">No recent transactions</p>'
+    return (f'<div class="box"><h2>Roto points</h2><div class="scroll"><table><thead><tr><th>Team</th>'
+            f'<th class="num">Pts</th>{stat_heads()}</tr></thead><tbody>{roto}</tbody></table></div></div>'
+            f'<div class="box"><h2>Season totals</h2><div class="scroll"><table><thead><tr><th>Team</th>'
+            f'<th class="num">GP</th>{stat_heads()}</tr></thead><tbody>{totals}</tbody></table></div></div>'
+            f'<div class="box"><h2>Recent transactions</h2>{feed_html}'
+            '<p class="foot pad">Rivals are the teams within 3 places of you.</p></div>')
 
 
 def render(d, path="/"):
-    head, top = standing(d)
-    body = (sec_today(d) + sec_moves(d) + sec_categories(d) + sec_lineup(d)
-            + sec_free_agents(d) + sec_standings(d) + sec_activity(d))
-    subs = {"%%TEAM%%": esc(d["me"]["name"]), "%%DATE%%": esc(d["today"].strftime("%A, %B %-d")),
-            "%%STAND%%": esc(head), "%%TOP%%": esc(top),
-            "%%NOW%%": esc(d["built"].strftime("%-I:%M %p")), "%%CACHE%%": str(CACHE_MIN), "%%BODY%%": body}
+    head, short, top = standing(d)
+    views = {"dashboard": view_dashboard, "team": view_team, "players": view_players,
+             "categories": view_categories, "league": view_league}
+    body = "".join(f'<section class="view" id="v-{k}" data-title="{esc(t)}"{"" if k == "dashboard" else " hidden"}>'
+                   f'{views[k](d)}</section>' for k, t in VIEWS)
+    nav = "".join(f'<a href="#{k}" data-view="{k}"{" aria-current=page" if k == "dashboard" else ""}>'
+                  f'{icon(k)}<span>{esc(t)}</span></a>' for k, t in VIEWS)
+    subs = {"%%TEAM%%": esc(d["me"]["name"]), "%%DATE%%": esc(d["today"].strftime("%a, %b %-d")),
+            "%%STAND%%": esc(head), "%%SHORT%%": esc(short), "%%PTS%%": f'{d["me"]["total"]:g}', "%%TOP%%": esc(top),
+            "%%NOW%%": esc(d["built"].strftime("%-I:%M %p")), "%%CACHE%%": str(CACHE_MIN), "%%NAV%%": nav, "%%BODY%%": body}
     out = PAGE
     for k, v in subs.items():
         out = out.replace(k, v)
@@ -1088,78 +1196,133 @@ def render(d, path="/"):
 
 
 PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark"><meta name="theme-color" content="#0e1729">
 <title>%%TEAM%% · %%STAND%%</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
-:root{--shell:#13213b;--shell-ink:#f4f1ea;--shell-sub:#bcc5d8;--bg:#f4f1ea;--card:#fffdf8;--raised:#ece7dc;
---line:rgba(19,33,59,.10);--line2:rgba(19,33,59,.20);--ink:#17202f;--sec:#465063;--mut:#5f687b;
---act:#0a7360;--actsoft:rgba(10,115,96,.11);--close:#2250b3;--closesoft:rgba(34,80,179,.10);
---protect:#9a4a05;--protectsoft:rgba(180,83,9,.13);--safe:#2c7443;--safesoft:rgba(44,116,67,.10);
---neg:#b8322b;--negsoft:rgba(184,50,43,.10);--dot:rgba(23,32,47,.26)}
-@media (prefers-color-scheme:dark){:root{--shell:#1a2b4b;--shell-ink:#eef1f6;--shell-sub:#b3bed3;--bg:#0c1320;
---card:#152034;--raised:#1d2a42;--line:rgba(232,236,243,.08);--line2:rgba(232,236,243,.17);--ink:#e8ecf3;
---sec:#b0b9cb;--mut:#939db1;--act:#40c9a8;--actsoft:rgba(64,201,168,.13);--close:#8aabff;--closesoft:rgba(138,171,255,.13);
---protect:#f2ab55;--protectsoft:rgba(242,171,85,.13);--safe:#72d293;--safesoft:rgba(114,210,147,.12);
---neg:#f4776f;--negsoft:rgba(244,119,111,.15);--dot:rgba(232,236,243,.30)}}
+:root{--bg:#0b1220;--rail:#0e1729;--card:#141f33;--raised:#1c2a43;--photo:#1d3156;--line:rgba(232,236,243,.08);
+--line2:rgba(232,236,243,.17);--ink:#e8ecf3;--sec:#b0b9cb;--mut:#8f99ad;--act:#40c9a8;--actink:#04241d;
+--actsoft:rgba(64,201,168,.13);--close:#8aabff;--closesoft:rgba(138,171,255,.13);--protect:#f2ab55;
+--protectsoft:rgba(242,171,85,.13);--safe:#72d293;--safesoft:rgba(114,210,147,.12);--neg:#f4776f;
+--negsoft:rgba(244,119,111,.15);--dot:rgba(232,236,243,.30);color-scheme:dark}
 *{box-sizing:border-box}
-html{-webkit-text-size-adjust:100%}
+html{-webkit-text-size-adjust:100%;background:var(--bg)}
 body{margin:0;background:var(--bg);color:var(--ink);font:15px/22px Geist,system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
 ::selection{background:var(--actsoft);color:var(--ink)}
-a{color:var(--act);text-underline-offset:3px}a:hover{color:var(--ink)}
-b,.strong{font-weight:600}
-.muted{color:var(--mut)}
-.num,.pts,.slot,.when,td.num,.track-wrap .end,.day b{font-family:"Geist Mono",ui-monospace,monospace;font-variant-numeric:tabular-nums}
-:focus-visible{outline:2px solid var(--act);outline-offset:2px;border-radius:6px}
+a{color:var(--act);text-underline-offset:3px}
+b,.strong{font-weight:600}.muted{color:var(--mut)}
+.num,td.num,.pts,.when,.kv b,.fz,.mv,.day b,.track-wrap .end,.tv{font-family:"Geist Mono",ui-monospace,monospace;font-variant-numeric:tabular-nums}
+:focus-visible{outline:2px solid var(--act);outline-offset:2px;border-radius:8px}
+[hidden]{display:none!important}
+*{scrollbar-color:var(--raised) transparent}
 
-.shell{background:var(--shell);color:var(--shell-ink)}
-.shell .in{max-width:880px;margin:0 auto;padding:20px 16px 22px}
-.shell .top{display:flex;justify-content:space-between;gap:12px;font-size:13px;color:var(--shell-sub)}
-.shell .team{font-weight:600;color:var(--shell-ink);letter-spacing:.02em}
-.shell h1{margin:10px 0 2px;font-size:26px;line-height:32px;font-weight:600;letter-spacing:-.01em;text-wrap:balance}
-.shell .sub{font-size:14px;color:var(--shell-sub)}
-.shell a{color:var(--shell-ink)}
+.app{display:grid;grid-template-columns:232px minmax(0,1fr);min-height:100vh}
+.rail{position:sticky;top:0;height:100vh;background:var(--rail);border-right:1px solid var(--line);padding:24px 12px 20px;display:flex;flex-direction:column}
+.brand{font-size:19px;font-weight:600;letter-spacing:.01em;padding:0 12px 28px}
+.rail nav{display:grid;gap:4px}
+.rail nav a,.tabbar a{color:var(--sec);text-decoration:none}
+.rail nav a{display:flex;align-items:center;gap:12px;padding:12px;border-radius:10px;transition:background-color 150ms,color 150ms}
+.rail nav a:hover{background:var(--card);color:var(--ink)}
+.rail nav a[aria-current]{background:var(--raised);color:var(--ink);font-weight:500}
+[aria-current] .ic{color:var(--act)}
+.ic{width:20px;height:20px;flex:none}
+.railfoot{margin-top:auto;padding:0 12px;font-size:12px;line-height:18px;color:var(--mut)}
 
-main{max-width:880px;margin:0 auto;padding:16px 16px 48px}
-.sec{background:var(--card);border:1px solid var(--line);border-radius:14px;margin:0 0 12px}
-.sec h2{margin:0;padding:16px 16px 4px;font-size:17px;line-height:24px;font-weight:600}
-summary{list-style:none;cursor:pointer}summary::-webkit-details-marker{display:none}
-.sec>summary{display:grid;grid-template-columns:auto 1fr 12px;align-items:baseline;gap:4px 12px;padding:16px;border-radius:14px}
-.sec>summary .t{font-size:17px;line-height:24px;font-weight:600}
-.sec>summary .dg{font-size:13px;color:var(--mut);text-align:right;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sec>summary:hover .t{color:var(--act)}
-.sec>.body{padding:0 16px 16px}
-.chev{width:8px;height:8px;border-right:1.5px solid var(--mut);border-bottom:1.5px solid var(--mut);transform:translateY(-3px) rotate(45deg);transition:transform 180ms cubic-bezier(.22,1,.36,1);justify-self:end;align-self:center}
-details[open]>summary>.chev{transform:translateY(1px) rotate(225deg)}
-h3{font-size:14px;font-weight:600;margin:20px 0 8px;color:var(--sec)}
+.main{padding:24px 28px 48px;min-width:0;max-width:1360px}
+.top{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin-bottom:20px}
+.top h1{margin:0;font-size:26px;line-height:32px;font-weight:600;letter-spacing:-.01em}
+.top .meta{font-size:13px;color:var(--mut);margin-top:2px}
+.stand{text-align:right}
+.stand .big{white-space:nowrap;display:inline-flex;align-items:baseline;gap:8px;padding:6px 14px;border-radius:999px;background:var(--raised);font-size:15px}
+.stand .big b{color:var(--act)}
+.stand .stand-sub{display:block;font-size:12px;color:var(--mut);margin-top:6px}
+
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}
+.tile{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px 18px;min-width:0}
+.tl{font-size:13px;color:var(--mut)}
+.tv{font-size:34px;line-height:42px;font-weight:500;margin-top:4px;letter-spacing:-.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tv small{font-size:20px;color:var(--mut);font-weight:400}
+.tile.name .tv{font-family:Geist,system-ui,sans-serif;font-weight:600;font-size:26px}
+.ts{font-size:13px;line-height:18px;color:var(--sec);margin-top:2px}
+.tile.accent{display:flex;align-items:center;gap:14px;color:var(--ink);text-decoration:none;transition:border-color 150ms}
+.tile.accent:hover{border-color:var(--act)}
+.tico{flex:none;display:grid;place-items:center;width:52px;height:52px;border-radius:14px;background:var(--act);color:var(--actink)}
+.tico .ic{width:26px;height:26px}
+.tv.sm{display:block;font:600 18px/24px Geist,system-ui,sans-serif;margin:0;letter-spacing:0}
+.tile.accent .ts{display:block}
+
+.split{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:16px;margin-top:20px;align-items:start}
+.pills{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
+.pill{appearance:none;font:500 12px/16px Geist,system-ui,sans-serif;letter-spacing:.06em;text-transform:uppercase;color:var(--sec);background:transparent;border:1px solid var(--line2);border-radius:999px;padding:10px 18px;cursor:pointer;transition:background-color 150ms,color 150ms,border-color 150ms}
+.pill:hover{color:var(--ink);border-color:var(--sec)}
+.pill.on{background:var(--raised);color:var(--ink);border-color:var(--act)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(156px,1fr));gap:10px}
+.card{appearance:none;font:inherit;color:inherit;text-align:center;display:flex;flex-direction:column;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:0 0 14px;cursor:pointer;overflow:hidden;transition:border-color 150ms,transform 150ms}
+.card:hover{border-color:var(--line2)}
+.card.sel{border-color:var(--act);box-shadow:0 0 0 1px var(--act)}
+.cimg{position:relative;display:block;width:100%;height:136px;background:radial-gradient(110% 85% at 50% 100%,var(--photo) 0%,var(--card) 72%)}
+.cphoto{display:block;width:100%;height:100%;object-fit:contain;object-position:50% 100%}
+.noimg{display:block;width:100%;height:100%}
+.cimg .badge{position:absolute;top:8px;right:8px;margin:0}
+.cname{font-weight:600;font-size:14px;line-height:20px;margin-top:10px;padding:0 8px}
+.csub{font-size:12px;line-height:16px;color:var(--mut);padding:0 8px}
+.cgame{font-size:12px;line-height:16px;color:var(--sec);margin-top:6px;padding:0 8px}
+.empty{color:var(--mut);padding:24px 0}
+
+.panel{position:sticky;top:24px;background:var(--card);border:1px solid var(--line);border-radius:16px;max-height:calc(100vh - 48px);overflow-y:auto;overscroll-behavior:contain}
+.pclose{display:none}
+.pphoto{height:230px;background:radial-gradient(100% 90% at 50% 100%,var(--photo) 0%,var(--card) 75%);border-bottom:1px solid var(--line)}
+.pimg{display:block;width:100%;height:100%;object-fit:contain;object-position:50% 100%}
+.panel-body{padding-bottom:18px}
+.panel-body>*:not(.pphoto){margin-left:18px;margin-right:18px}
+.pname{font-size:22px;line-height:28px;font-weight:600;margin-top:16px;margin-bottom:0}
+.ppos{color:var(--act);font-size:14px;margin-top:2px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+.chip{font-size:12px;line-height:16px;color:var(--sec);background:var(--raised);border-radius:999px;padding:5px 10px}
+.pnote{font-size:13px;line-height:19px;color:var(--sec);margin:10px 0 0}
+.pnote.warn{color:var(--protect)}.pnote.act{color:var(--act)}
+.pblock{border-top:1px solid var(--line);margin-top:16px;padding-top:14px}
+.pbh{display:flex;justify-content:space-between;font-size:13px;color:var(--mut);margin-bottom:10px}
+.pbh b{font-family:"Geist Mono",monospace;color:var(--ink)}
+.kv{display:grid;grid-template-columns:repeat(4,1fr);gap:10px 8px}
+.kv div{display:flex;flex-direction:column}.kv span{font-size:11px;color:var(--mut);letter-spacing:.04em}
+.kv b{font-size:15px;font-weight:500}
+.fit{display:grid;grid-template-columns:44px 1fr 40px;gap:10px;align-items:center;height:24px}
+.fc{font-size:12px;color:var(--sec)}
+.fbar{position:relative;height:8px;border-radius:4px;background:var(--raised)}
+.fbar::after{content:"";position:absolute;left:50%;top:-3px;bottom:-3px;width:1px;background:var(--line2)}
+.fbar i{position:absolute;top:0;bottom:0;border-radius:4px}
+.fbar i.pos{background:var(--safe)}.fbar i.neg{background:var(--neg)}
+.fz{font-size:12px;color:var(--sec);text-align:right}
+
+.cols{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:16px;margin-top:20px;align-items:start}
+.box{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px 18px;margin-bottom:16px}
+.box h2{display:flex;justify-content:space-between;align-items:baseline;margin:0 0 8px;font-size:16px;line-height:24px;font-weight:600}
+.more-link{font-size:13px;font-weight:500;text-decoration:none}
 .foot{font-size:12px;line-height:18px;color:var(--mut);margin:12px 0 0}
 .lbl{display:block;font-size:12px;color:var(--mut)}
-
-.status{list-style:none;margin:0;padding:4px 16px 14px}
-.status li{display:grid;grid-template-columns:10px 1fr;gap:12px;padding:8px 0;border-top:1px solid var(--line)}
+.why{display:block;font-size:13px;line-height:19px;color:var(--mut);font-weight:400}
+.status{list-style:none;margin:0;padding:0}
+.status li{display:grid;grid-template-columns:10px 1fr;gap:12px;padding:9px 0;border-top:1px solid var(--line)}
 .status li:first-child{border-top:0}
 .status .mark{width:8px;height:8px;border-radius:4px;margin-top:7px;background:var(--mut)}
 .status .ok .mark{background:var(--safe)}.status .todo .mark{background:var(--act)}.status .warn .mark{background:var(--neg)}
-.status .todo{font-weight:500}
-.why{display:block;font-size:13px;color:var(--mut);font-weight:400}
+.moves .move{display:grid;grid-template-columns:44px minmax(0,1fr) auto;gap:12px;align-items:center;padding:10px 0;border-top:1px solid var(--line);color:inherit;text-decoration:none}
+.moves .move:first-child{border-top:0}
+.moves .move:hover .mt{color:var(--act)}
+.mimg{width:44px;height:52px;border-radius:10px;background:var(--photo);object-fit:cover;object-position:50% 0}
+.mv{font-size:13px;font-weight:500;color:var(--mut)}.mv.pos{color:var(--act)}
 
-.rows .row{border-top:1px solid var(--line)}.rows .row:first-child{border-top:0}
-.row>summary{display:grid;grid-template-columns:1fr auto 12px;gap:12px;align-items:center;padding:12px 0}
-.row .note{font-size:13px;color:var(--mut)}.row .note.pos{color:var(--act);font-weight:600;font-family:"Geist Mono",monospace}
-.row:hover .what{color:var(--act)}
-.more{padding:0 0 14px;font-size:14px;color:var(--sec)}
-.more p{margin:8px 0 0}
-.warn-txt{color:var(--protect)}
-.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-
-.chase{margin:0 0 12px;padding:10px 12px;border-radius:10px;background:var(--closesoft);font-size:14px}
-.chead,.crow>summary{display:grid;grid-template-columns:48px 52px 1fr 96px 12px;gap:12px;align-items:center}
+.chase{margin:0 0 12px;padding:10px 12px;border-radius:10px;background:var(--closesoft);font-size:14px;line-height:20px}
+summary{list-style:none;cursor:pointer}summary::-webkit-details-marker{display:none}
+.chead,.crow>summary,.crow.flat{display:grid;grid-template-columns:48px 52px minmax(0,1fr) 92px 12px;gap:12px;align-items:center}
+.crow.flat{grid-template-columns:48px 52px minmax(0,1fr) auto;color:inherit;text-decoration:none}
 .chead{font-size:12px;color:var(--mut);padding:0 0 6px;border-bottom:1px solid var(--line)}
-.crow{border-bottom:1px solid var(--line)}.crow:last-child{border-bottom:0}
-.crow>summary{padding:10px 0}
+.crow{border-bottom:1px solid var(--line)}.crows>.crow:last-child{border-bottom:0}
+.crow>summary,.crow.flat{padding:10px 0}
 .crow .cat{font-weight:600}
 .crow .pts{font-size:17px;font-weight:500}.of{font-size:12px;color:var(--mut);font-weight:400}
 .gaps{display:flex;flex-direction:column;font-size:13px;line-height:18px;min-width:0}
@@ -1167,8 +1330,9 @@ h3{font-size:14px;font-weight:600;margin:20px 0 8px;color:var(--sec)}
 .tag.close{background:var(--closesoft);color:var(--close)}.tag.protect{background:var(--protectsoft);color:var(--protect)}
 .tag.safe{background:var(--safesoft);color:var(--safe)}
 .crow:hover .cat{color:var(--act)}
-.crow .more{padding-left:60px}
-
+.crow .more{padding:0 0 14px 60px;font-size:14px;color:var(--sec)}.more p{margin:8px 0 0}
+.chev{width:8px;height:8px;border-right:1.5px solid var(--mut);border-bottom:1.5px solid var(--mut);transform:translateY(-3px) rotate(45deg);transition:transform 180ms cubic-bezier(.22,1,.36,1);justify-self:end}
+details[open]>summary>.chev{transform:translateY(1px) rotate(225deg)}
 .track-wrap{display:grid;grid-template-columns:auto 1fr auto;gap:10px;align-items:center;margin:4px 0 6px;font-size:11px;color:var(--mut)}
 .track{position:relative;height:24px}
 .track::before{content:"";position:absolute;left:0;right:0;top:50%;height:1px;background:var(--line2)}
@@ -1176,65 +1340,101 @@ h3{font-size:14px;font-weight:600;margin:20px 0 8px;color:var(--sec)}
 .track i{width:7px;height:7px;background:var(--dot)}
 .track b{width:13px;height:13px;background:var(--act);box-shadow:0 0 0 3px var(--card);z-index:1}
 
-.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;margin:0 -16px;padding:0 16px}
-table{border-collapse:collapse;width:100%;font-size:13px}
-th,td{padding:8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle;white-space:nowrap}
-th{font-size:12px;color:var(--mut);font-weight:400}
-th:first-child,td:first-child{position:sticky;left:0;background:var(--card);z-index:1;padding-left:0}
-tr:last-child td{border-bottom:0}td.num,th.num{text-align:right}
-tr.chg td{background:var(--actsoft)}tr.me td{background:var(--raised);font-weight:600}
-td.slot{color:var(--sec)}td.slot .was{color:var(--mut)}
-.pl{display:flex;align-items:center;gap:10px}
-.hs{flex:none;width:30px;height:38px;border-radius:7px;background:var(--raised);object-fit:cover;object-position:top}
-.name{font-weight:500}.sub{color:var(--mut);font-size:12px;line-height:16px;margin-top:2px}
-.badge{display:inline-block;margin-left:6px;padding:0 5px;border-radius:5px;font:500 11px/16px "Geist Mono",monospace;vertical-align:1px}
-.badge.out{background:var(--negsoft);color:var(--neg)}.badge.q{color:var(--protect);box-shadow:inset 0 0 0 1px var(--protectsoft)}
-.helps{margin-left:8px;font-size:12px;color:var(--safe)}
-.live{display:inline-block;width:6px;height:6px;border-radius:3px;background:var(--safe);margin-right:6px;vertical-align:2px}
-.dim{color:var(--sec)}
-
+.sched{margin-top:16px}
 .days{display:grid;grid-template-columns:repeat(7,1fr);gap:6px}
-.day{border:1px solid var(--line);border-radius:10px;padding:6px 8px;display:flex;flex-direction:column;align-items:center}
+.day{border:1px solid var(--line);border-radius:10px;padding:6px 4px;display:flex;flex-direction:column;align-items:center}
 .day span{font-size:12px;color:var(--mut)}.day b{font-size:18px;line-height:26px;font-weight:500}
 .day.light{border-color:var(--safe);background:var(--safesoft)}.day.heavy{background:var(--raised)}
-
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;margin:0 -18px;padding:0 18px}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{padding:8px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+th{font-size:12px;color:var(--mut);font-weight:400}
+th:first-child,td:first-child{position:sticky;left:0;background:var(--card);padding-left:0;z-index:1}
+tr:last-child td{border-bottom:0}td.num,th.num{text-align:right}
+tr.me td{background:var(--raised);font-weight:600}
+.badge{display:inline-block;margin-left:8px;padding:0 5px;border-radius:5px;font:500 11px/16px "Geist Mono",monospace;vertical-align:2px}
+.badge.out{background:var(--negsoft);color:var(--neg)}.badge.q{background:var(--protectsoft);color:var(--protect)}
 .feed{list-style:none;margin:0;padding:0}
 .feed li{display:grid;grid-template-columns:130px 1fr;gap:4px 12px;padding:10px 0;border-bottom:1px solid var(--line);font-size:14px}
-.feed li:last-child{border-bottom:0}.feed .when{color:var(--mut);font-size:12px}.feed .team{font-weight:600}
-.feed .txs{grid-column:2}
+.feed li:last-child{border-bottom:0}.feed .when{color:var(--mut);font-size:12px}.feed .team{font-weight:600}.feed .txs{grid-column:2}
 .rival{margin-left:8px;font-size:11px;font-weight:500;padding:0 6px;border-radius:8px;background:var(--closesoft);color:var(--close)}
 .tx{display:inline-block;width:40px;font:500 11px/16px "Geist Mono",monospace;color:var(--mut)}.tx.add{color:var(--safe)}.tx.drop{color:var(--neg)}
+.tabbar,.scrim{display:none}
 
-footer{max-width:880px;margin:0 auto;padding:0 16px 32px;color:var(--mut);font-size:12px;line-height:18px}
-
-@media (max-width:600px){
-.shell h1{font-size:22px;line-height:28px}
-.sec>summary{grid-template-columns:1fr 12px}.sec>summary .dg{grid-column:1;grid-row:2;text-align:left}
-.sec>summary .chev{grid-column:2;grid-row:1}
-.chead,.crow>summary{grid-template-columns:42px 44px 1fr auto 12px;gap:10px}
-.chead span:nth-child(4){visibility:hidden}
+@media (max-width:1100px){.split{grid-template-columns:minmax(0,1fr) 300px}.cols{grid-template-columns:1fr}}
+@media (max-width:900px){
+.app{grid-template-columns:1fr}.rail{display:none}
+.main{padding:18px 14px calc(88px + env(safe-area-inset-bottom))}
+.top{align-items:flex-start}.top h1{font-size:22px;line-height:28px}.stand .stand-sub{display:none}
+.tiles{grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.tile{padding:12px}.tl,.ts{font-size:12px;line-height:16px}.tv{font-size:26px;line-height:32px}.tile.name .tv{font-size:18px;line-height:32px}.tv small{font-size:16px}
+.tile.accent{grid-column:1/-1}
+.split{grid-template-columns:1fr}
+.grid{grid-template-columns:repeat(auto-fill,minmax(140px,1fr))}
+.panel{position:fixed;left:0;right:0;bottom:0;top:auto;max-height:86vh;border-radius:20px 20px 0 0;border-bottom:0;z-index:40;transform:translateY(105%);transition:transform 240ms cubic-bezier(.22,1,.36,1);padding-bottom:env(safe-area-inset-bottom)}
+.panel.open{transform:none;box-shadow:0 -12px 40px rgba(0,0,0,.45)}
+.pclose{display:grid;place-items:center;position:sticky;top:10px;margin:10px 10px -46px auto;width:36px;height:36px;border-radius:18px;border:0;background:var(--raised);color:var(--ink);z-index:2;cursor:pointer}
+.pclose .ic{width:18px;height:18px}
+.scrim{display:block;position:fixed;inset:0;background:rgba(3,7,15,.6);z-index:39}
+.tabbar{display:grid;grid-template-columns:repeat(5,1fr);position:fixed;left:0;right:0;bottom:0;z-index:30;background:var(--rail);border-top:1px solid var(--line);padding:6px 4px calc(6px + env(safe-area-inset-bottom))}
+.tabbar a{display:flex;flex-direction:column;align-items:center;gap:2px;font-size:11px;line-height:14px;padding:6px 0;border-radius:10px}
+.tabbar a[aria-current]{color:var(--ink)}
 .crow .more{padding-left:0}
-.pair{grid-template-columns:1fr}
-.days{grid-template-columns:repeat(7,1fr);gap:4px}.day{padding:4px 2px}
+.chead,.crow>summary{grid-template-columns:42px 44px minmax(0,1fr) auto 12px;gap:10px}
+.crow.flat{grid-template-columns:42px 44px minmax(0,1fr) auto;gap:10px}
+.chead span:nth-child(4){visibility:hidden}
 .feed li{grid-template-columns:1fr}.feed .txs{grid-column:1}
+.days{gap:4px}
 }
-@media (prefers-reduced-motion:reduce){.chev{transition:none}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style></head><body>
-<header class="shell"><div class="in">
-<div class="top"><span class="team">%%TEAM%%</span><span>%%DATE%%</span></div>
-<h1>%%STAND%%</h1>
-<div class="sub">%%TOP%%</div>
-<div class="sub">Updated %%NOW%% · <a href="/refresh">Refresh</a></div>
-</div></header>
-<main>
+<div class="app">
+<aside class="rail"><div class="brand">%%TEAM%%</div><nav aria-label="Views">%%NAV%%</nav>
+<div class="railfoot">Read-only Yahoo data, refreshed at most every %%CACHE%% minutes. Make every move in the Yahoo app.</div></aside>
+<div class="main">
+<header class="top"><div><h1 id="vtitle">Dashboard</h1>
+<div class="meta">%%DATE%% · updated %%NOW%% · <a href="/refresh">Refresh</a></div></div>
+<div class="stand"><span class="big"><b>%%SHORT%%</b>%%PTS%% pts</span><span class="stand-sub">%%TOP%%</span></div></header>
 %%BODY%%
-</main>
-<footer>Private site on your Tailscale network. Data from Yahoo Fantasy (read-only, personal use) and ESPN's public schedule and injury list. Refreshes at most every %%CACHE%% minutes. Every move is a suggestion; make changes in the Yahoo app.</footer>
+</div>
+<nav class="tabbar" aria-label="Views">%%NAV%%</nav>
+<div class="scrim" hidden></div>
+</div>
 <script>
-(function(){var k="djb-open",s={};try{s=JSON.parse(localStorage.getItem(k)||"{}")}catch(e){}
-document.querySelectorAll("details[data-keep]").forEach(function(d){if(d.id in s)d.open=!!s[d.id];
-d.addEventListener("toggle",function(){s[d.id]=d.open;try{localStorage.setItem(k,JSON.stringify(s))}catch(e){}})});
-var h=location.hash.slice(1),t=h&&document.getElementById(h);if(t&&t.tagName==="DETAILS"){t.open=true;t.scrollIntoView()}})();
+(function(){
+var mq=matchMedia("(max-width:900px)"),scrim=document.querySelector(".scrim"),title=document.getElementById("vtitle");
+function closeSheet(){document.querySelectorAll(".panel.open").forEach(function(p){p.classList.remove("open")});scrim.hidden=true}
+function select(view,pid,open){
+  var v=document.getElementById("v-"+view);if(!v)return;var panel=v.querySelector(".panel");if(!panel)return;var found=false;
+  v.querySelectorAll(".card").forEach(function(c){var on=c.dataset.pid===String(pid);c.classList.toggle("sel",on);c.setAttribute("aria-pressed",on);if(on)found=true});
+  if(!found)return;
+  panel.querySelectorAll(".panel-body").forEach(function(b){b.hidden=b.dataset.pid!==String(pid)});
+  panel.scrollTop=0;
+  if(open&&mq.matches){panel.classList.add("open");scrim.hidden=false;panel.querySelector(".pclose").focus()}
+}
+function route(){
+  var parts=location.hash.slice(1).split("/"),view=parts[0]||"dashboard",anchor=null;
+  if(!document.getElementById("v-"+view)){anchor=document.getElementById(view);view="dashboard"}
+  document.querySelectorAll(".view").forEach(function(v){v.hidden=v.id!=="v-"+view});
+  document.querySelectorAll("[data-view]").forEach(function(a){if(a.dataset.view===view)a.setAttribute("aria-current","page");else a.removeAttribute("aria-current")});
+  var v=document.getElementById("v-"+view);title.textContent=v.dataset.title;document.title=v.dataset.title+" · %%TEAM%%";
+  closeSheet();
+  if(parts[1]){select(view,parts[1],true);var c=v.querySelector(".card.sel");if(c)c.scrollIntoView({block:"nearest"})}
+  else if(!mq.matches){var cur=v.querySelector(".card.sel")||v.querySelector(".card:not([hidden])");if(cur)select(view,cur.dataset.pid,false)}
+  if(anchor)anchor.scrollIntoView();else if(!parts[1])window.scrollTo(0,0);
+}
+document.addEventListener("click",function(e){
+  var c=e.target.closest(".card");
+  if(c){var view=c.closest(".view").id.slice(2);select(view,c.dataset.pid,true);history.replaceState(null,"","#"+view+"/"+c.dataset.pid);return}
+  var p=e.target.closest(".pill");
+  if(p){var v=p.closest(".view"),f=p.dataset.f,n=0;
+    v.querySelectorAll(".pill").forEach(function(x){x.classList.toggle("on",x===p);x.setAttribute("aria-pressed",x===p)});
+    v.querySelectorAll(".card").forEach(function(k){var show=f==="all"||(f==="il"?k.dataset.il==="1":f==="inj"?k.dataset.inj==="1":k.dataset.pos.split(" ").indexOf(f)>=0);k.hidden=!show;if(show)n++});
+    v.querySelector(".empty").hidden=n>0;return}
+  if(e.target.closest(".pclose")||e.target===scrim)closeSheet();
+});
+document.addEventListener("keydown",function(e){if(e.key==="Escape")closeSheet()});
+window.addEventListener("hashchange",route);route();
+})();
 </script>
 </body></html>"""
 
