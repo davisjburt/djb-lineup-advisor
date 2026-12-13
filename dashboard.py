@@ -383,12 +383,14 @@ def recent_transactions(lg, count=15):
 
 
 # ------------------------------------------------------------------ analysis
-def classify_moves(roster, moves, positions):
+def classify_moves(roster, moves, positions, games=None):
     """Turn the lineup plan into the moves that actually change who counts today.
 
     The plan benches every idle starter. Benching one only matters when someone
     else needs his slot, so an idle starter whose slot nobody takes stays put and
-    isn't listed. Returns (moves to show, final slot for every player)."""
+    isn't listed. The same holds for an Out starter with no game today: he scores
+    nothing wherever he sits, so moving him is a no-op until his team plays.
+    Returns (moves to show, final slot for every player)."""
     cur = {p["player_id"]: p.get("selected_position", BENCH) for p in roster}
     byid = {p["player_id"]: p for p in roster}
     final = dict(cur)
@@ -398,7 +400,8 @@ def classify_moves(roster, moves, positions):
     for m in moves:
         pid, old, new = m["player_id"], cur.get(m["player_id"]), m["selected_position"]
         status = (byid[pid].get("status") or "").upper()
-        if new == BENCH and old in cap and status not in OUT_STATUSES and used[old] < cap[old]:
+        idle = games is not None and team_code(byid[pid].get("editorial_team_abbr")) not in games
+        if new == BENCH and old in cap and (status not in OUT_STATUSES or idle) and used[old] < cap[old]:
             final[pid] = old  # his slot is still free, so leaving him there changes nothing
             used[old] += 1
 
@@ -747,7 +750,7 @@ def build():
     games_today = espn_day(today)
     states = {c: g["state"] for c, g in games_today.items()}
     moves, _ = plan_lineup([dict(p) for p in roster], positions, states)
-    shown_moves, plan_pos = classify_moves(roster, moves, positions)
+    shown_moves, plan_pos = classify_moves(roster, moves, positions, states)
 
     fa, shots = available_players(lg, lk)
     try:
